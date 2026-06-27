@@ -184,25 +184,70 @@ def test_repeated_pitch_matches_gate_not_play_line():
 
 
 def test_glides_to_a_stop():
-    """The head decelerates into its stop rather than holding full speed then halting.
+    """The head decelerates through the buffer rather than stopping suddenly.
 
     Regression for: 'doesn't glide to a stop, it just maintains full speed until
-    stopping suddenly.'
+    stopping suddenly.' The glide happens in the buffer zone (play line -> bottom),
+    so this uses a non-zero buffer.
     """
-    notes = make_notes([(5.0, 60)])
-    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0, glide_tau=0.7)
+    notes = make_notes([(3.0, 60)])
+    buffer = 1.0
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=buffer, glide_tau=0.7)
     dt = 0.01
-    samples = simulate(tracker, events=[], duration=6.0, dt=dt)
+    samples = simulate(tracker, events=[], duration=8.0, dt=dt)
     heads = [h for _, h in samples]
 
     def speed_near(t):
         i = int(t / dt)
         return heads[i] - heads[i - 1]
 
-    mid_speed = speed_near(2.0)        # well before the stop: ~ tempo * dt
-    near_stop_speed = speed_near(4.9)  # just before the note reaches the bottom
+    mid_speed = speed_near(2.0)         # approaching the play line: ~ tempo * dt
+    near_stop_speed = speed_near(5.0)   # deep in the buffer, nearing the bottom
     assert near_stop_speed < 0.5 * mid_speed  # clearly decelerating
-    assert abs(tracker.head - 5.0) < 0.1       # eased to (asymptotic) rest at the note
+    assert abs(tracker.head - (3.0 + buffer)) < 0.1  # eased to rest at the bottom
+
+
+def test_patience_high_waits_forever():
+    """patience=1 never abandons a missed note (Wait-mode behavior)."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64)]
+    notes = make_notes(specs)
+    buffer = 1.0
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=buffer, patience=1.0)
+    # Play notes 1 and 2 on time; never play note 3.
+    samples = simulate(tracker, [(1.0, 60), (2.0, 62)], duration=10.0)
+
+    assert notes[-1].played is False
+    # Head holds at the gate note's bottom and never passes it.
+    assert max(h for _, h in samples) <= 3.0 + buffer + 0.05
+    assert abs(tracker.head - (3.0 + buffer)) < 0.1
+
+
+def test_patience_zero_holds_tempo():
+    """patience=0 skips an overdue note immediately and holds tempo (Tempo-mode)."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0, patience=0.0)
+    # Play notes 1 and 2 on time; never play note 3.
+    simulate(tracker, [(1.0, 60), (2.0, 62)], duration=6.0)
+
+    assert notes[-1].played is False     # skipped, stays unplayed (white)
+    assert tracker.head > 4.5            # kept advancing at tempo past the missed note
+
+
+def test_patience_mid_waits_then_continues():
+    """patience=0.5 waits about T_wait at a missed note, then moves on."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64)]
+    notes = make_notes(specs)
+    # patience_scale=1.0 -> T_wait = 1.0s at patience 0.5.
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            patience=0.5, patience_scale=1.0)
+    samples = simulate(tracker, [(1.0, 60), (2.0, 62)], duration=6.0)
+
+    # Note 3 becomes due ~t=3; the head should still be waiting there at t=3.5...
+    assert head_at(samples, 3.5) < 3.1
+    # ...and have moved on by t=4.5 (after the ~1s timeout).
+    assert head_at(samples, 4.5) > 3.3
+    assert notes[-1].played is False     # abandoned note stays unplayed
 
 
 def test_reset_clears_state():

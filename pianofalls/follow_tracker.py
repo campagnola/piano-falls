@@ -77,7 +77,8 @@ class FollowTracker:
 
     def __init__(self, notes, *, initial_tempo=1.0, buffer=0.0,
                  match_window=2.0, correction_gain=0.3, tempo_smoothing=0.3,
-                 tempo_clamp=(0.25, 4.0), glide_tau=0.7):
+                 tempo_clamp=(0.25, 4.0), glide_tau=0.7,
+                 patience=1.0, patience_scale=1.0):
         """
         Parameters
         ----------
@@ -104,6 +105,13 @@ class FollowTracker:
         glide_tau : float
             Time constant (seconds) for easing the head to a stop at the cap, so
             a gated note glides to rest at the bottom rather than stopping dead.
+        patience : float
+            Wait/tempo tradeoff in [0, 1]. 1 = wait forever for a missed note
+            (like Wait mode); 0 = never wait, skip overdue notes immediately and
+            hold tempo (like Constant Tempo). See ``set_patience``.
+        patience_scale : float
+            Seconds; sets the wait timeout at the midpoint (``patience = 0.5``
+            gives ``T_wait = patience_scale``).
         """
         self.notes = notes
         self._start_times = [n.start_time for n in notes]
@@ -114,6 +122,9 @@ class FollowTracker:
         self.tempo_smoothing = tempo_smoothing
         self.tempo_clamp = tempo_clamp
         self.glide_tau = glide_tau
+
+        self.patience_scale = patience_scale
+        self.set_patience(patience)
 
         self.nominal_tempo = initial_tempo
         self.reset(0.0)
@@ -136,6 +147,8 @@ class FollowTracker:
         self._gate_index = 0
         # Recent anchors kept only for potential future use / debugging.
         self._anchors = deque(maxlen=16)
+        # How long the head has been waiting on an overdue, unplayed gate note.
+        self._stall_time = 0.0
 
     def set_nominal_tempo(self, tempo):
         """Update the fallback/clamp-centre tempo (from the Speed control).
@@ -149,6 +162,25 @@ class FollowTracker:
     def set_buffer(self, buffer):
         """Update the play-line buffer (lead allowance / dead-zone)."""
         self.buffer = buffer
+
+    def set_patience(self, patience):
+        """Set the wait/tempo tradeoff and recompute the wait timeout.
+
+        ``patience`` in [0, 1] maps to ``T_wait``, how long the head will wait on
+        an overdue unplayed note before abandoning it (see ``update``):
+
+        * patience >= 1 -> T_wait = inf   (never give up: behaves like Wait mode)
+        * patience <= 0 -> T_wait = 0     (give up at once: holds tempo, skips)
+        * in between     -> T_wait = patience_scale * patience / (1 - patience)
+          (smooth and monotonic; the midpoint 0.5 gives T_wait = patience_scale).
+        """
+        self.patience = patience
+        if patience >= 1.0:
+            self.wait_timeout = float('inf')
+        elif patience <= 0.0:
+            self.wait_timeout = 0.0
+        else:
+            self.wait_timeout = self.patience_scale * patience / (1.0 - patience)
 
     def feed_notes(self, events):
         """Match incoming note-on events to the notes we expect next.
@@ -172,21 +204,47 @@ class FollowTracker:
     def update(self, dt):
         """Advance the head by ``dt`` real-seconds and return its new value.
 
-        Free-runs at the estimated tempo (smooth), but eases to a stop at the cap
-        ``gate.start + buffer`` so a gated note settles smoothly at the bottom of
-        the screen. The head is never moved backward here -- re-alignment toward
-        the player happens only on matches, in ``_correct_head``.
+        The controller has two phases relative to the gate note:
+
+        * **Approaching** -- while the note is still above the play line, the head
+          advances at the full estimated tempo, so notes arrive at the play line
+          on time with no deceleration.
+        * **Waiting** -- once the head reaches the note's play-line time without
+          it being played, the note is overdue. The head glides on through the
+          buffer toward ``gate.start + buffer`` (the bottom of the screen),
+          decelerating to a smooth stop, while a patience clock runs. After
+          ``wait_timeout`` we give up on the note and move on (see
+          ``set_patience``): at full patience the timeout is infinite (pure
+          waiting); at zero patience it is zero (never wait -- hold tempo, skip).
+
+        The head is never moved backward here -- re-alignment toward the player
+        happens only on matches, in ``_correct_head``.
         """
         gate = self._gate_note()
-        cap = gate.start_time + self.buffer if gate is not None else float('inf')
+        step = self.tempo * dt
+
+        # Approaching phase: bring the note to the play line at full tempo.
+        if gate is None or self.head + step <= gate.start_time:
+            self.head += step
+            self._stall_time = 0.0
+            return self.head
+
+        # Waiting phase: the note is due/overdue. Glide through the buffer toward
+        # the bottom, decelerating as we approach it.
+        cap = gate.start_time + self.buffer
         remaining = cap - self.head
         if remaining > 0:
-            # Advance at tempo when far from the cap; switch to an exponential
-            # glide as we approach it, so the head decelerates into a stop
-            # instead of charging in and halting abruptly.
             glide_step = remaining * (1 - math.exp(-dt / self.glide_tau))
-            self.head += min(self.tempo * dt, glide_step)
+            self.head += min(step, glide_step)
         # remaining <= 0: head is at/over the cap; hold it (never rewind).
+
+        # Patience clock: give up on the overdue note after wait_timeout.
+        self._stall_time += dt
+        if self._stall_time >= self.wait_timeout:
+            # Assume the player has moved on. Nudge player_pos just past the note
+            # so _gate_note skips it; it stays unplayed (white) and scrolls away.
+            self.player_pos = max(self.player_pos, gate.start_time + 1e-3)
+            self._stall_time = 0.0
         return self.head
 
     # --- internals -------------------------------------------------------
@@ -243,6 +301,8 @@ class FollowTracker:
         # monotonic so out-of-order chord notes don't drag it backward.
         self.player_pos = max(self.player_pos, song_time)
         self._matched_any = True
+        # A real match advances the gate, so the wait clock starts fresh.
+        self._stall_time = 0.0
 
         self._correct_head(song_time)
 

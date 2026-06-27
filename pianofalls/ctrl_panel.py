@@ -7,6 +7,7 @@ class CtrlPanel(QtWidgets.QWidget):
     autoplay_volume_changed = QtCore.Signal(float)
     scroll_mode_changed = QtCore.Signal(str)
     play_line_changed = QtCore.Signal(float)
+    follow_patience_changed = QtCore.Signal(float)
 
     def __init__(self):
         super().__init__()
@@ -43,10 +44,23 @@ class CtrlPanel(QtWidgets.QWidget):
         )
         self.layout.addWidget(self.play_line_spin)
 
+        # Follow-mode wait/tempo tradeoff: "Wait" (left) waits for every note,
+        # "Tempo" (right) holds the player's tempo and skips missed notes.
+        self.follow_patience_label = QtWidgets.QLabel('Follow:')
+        self.follow_patience_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.layout.addWidget(self.follow_patience_label)
+        self.layout.addWidget(QtWidgets.QLabel('Wait'))
+        self.follow_patience_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.follow_patience_slider.setRange(0, 100)
+        self.follow_patience_slider.setMaximumWidth(80)
+        self.layout.addWidget(self.follow_patience_slider)
+        self.layout.addWidget(QtWidgets.QLabel('Tempo'))
+
         self.load_button.clicked.connect(self.on_load)
         self.autoplay_volume_spin.valueChanged.connect(self.on_autoplay_volume_changed)
         self.scroll_mode_combo.currentIndexChanged.connect(self.on_scroll_mode_changed)
         self.play_line_spin.valueChanged.connect(self.on_play_line_changed)
+        self.follow_patience_slider.valueChanged.connect(self.on_follow_patience_changed)
 
     def load_config(self):
         scroll_mode = config['scroll_mode']
@@ -66,6 +80,11 @@ class CtrlPanel(QtWidgets.QWidget):
         self.play_line_spin.setValue(play_line_seconds)
         # Ensure signal is emitted even if value doesn't change
         self.play_line_changed.emit(play_line_seconds)
+
+        follow_patience = config['follow_patience']
+        self.follow_patience_slider.setValue(int(round(follow_patience * 100)))
+        # Ensure signal is emitted even if value doesn't change
+        self.follow_patience_changed.emit(follow_patience)
 
     def on_load(self):
         mw = self.window()
@@ -89,3 +108,8 @@ class CtrlPanel(QtWidgets.QWidget):
     def on_play_line_changed(self, value):
         self.play_line_changed.emit(value)
         config['play_line_seconds'] = value
+
+    def on_follow_patience_changed(self, value):
+        patience = value / 100.0
+        self.follow_patience_changed.emit(patience)
+        config['follow_patience'] = patience

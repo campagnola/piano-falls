@@ -27,6 +27,8 @@ default_config = {
     "follow_tempo_smoothing": 0.3,  # EMA weight for newly measured tempo
     "follow_tempo_clamp": [0.25, 4.0],  # min/max tempo as multiples of the Speed setting
     "follow_glide_tau": 0.7,  # seconds; easing time constant when gliding to a stop at a gated note
+    "follow_patience": 0.7,  # wait<->tempo tradeoff: 1=wait for every note, 0=hold tempo and skip
+    "follow_patience_scale": 1.0,  # seconds; wait timeout at patience=0.5
 }
 
 

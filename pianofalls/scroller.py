@@ -22,6 +22,7 @@ class TimeScroller(QtCore.QObject):
         self.scrolling = False
         self.scroll_mode = None
         self.play_line_seconds = 0.0  # play-line offset; used by follow mode as the late-note buffer
+        self.follow_patience = config['follow_patience']  # follow-mode wait/tempo tradeoff
 
         self.set_scroll_mode('wait')
 
@@ -70,6 +71,7 @@ class TimeScroller(QtCore.QObject):
         if old_midi_output is not None:
             self.scroll_mode.midi_output = old_midi_output
         self.scroll_mode.set_play_line(self.play_line_seconds)
+        self.scroll_mode.set_patience(self.follow_patience)
 
     def set_track_modes(self, track_modes):
         """Set the track modes for the current scroll mode"""
@@ -120,6 +122,11 @@ class TimeScroller(QtCore.QObject):
         """
         self.play_line_seconds = seconds
         self.scroll_mode.set_play_line(seconds)
+
+    def set_follow_patience(self, patience):
+        """Set the follow-mode wait/tempo tradeoff (0=tempo, 1=wait)."""
+        self.follow_patience = patience
+        self.scroll_mode.set_patience(patience)
 
     def on_midi_message(self, midi_input, msg):
         self.scroll_mode.on_midi_message(msg)
@@ -176,6 +183,7 @@ class ScrollMode:
         self.midi_output = None
         self.autoplay_volume = 1.0  # 0.0-1.0 scale factor
         self.play_line_seconds = 0.0  # play-line offset (used by follow mode)
+        self.patience = config['follow_patience']  # wait/tempo tradeoff (used by follow mode)
         self.autoplay_volume_randomness = config['autoplay_volume_randomness'] / 100.0  # 0.0-1.0 scale
         self.active_autoplay_notes = {}  # Map note_id -> note object for fast lookup
 
@@ -232,6 +240,10 @@ class ScrollMode:
     def set_play_line(self, seconds):
         """Set the play-line offset. Most modes ignore it; follow mode uses it."""
         self.play_line_seconds = seconds
+
+    def set_patience(self, patience):
+        """Set the wait/tempo tradeoff. Most modes ignore it; follow mode uses it."""
+        self.patience = patience
 
     def reset_future_notes_played(self):
         """Reset played state of future notes based on current time and track modes
@@ -431,6 +443,8 @@ class FollowScrollMode(ScrollMode):
             tempo_smoothing=config['follow_tempo_smoothing'],
             tempo_clamp=tuple(config['follow_tempo_clamp']),
             glide_tau=config['follow_glide_tau'],
+            patience=self.patience,
+            patience_scale=config['follow_patience_scale'],
         )
         self.tracker.reset(self.scroller.target_time)
 
@@ -451,6 +465,11 @@ class FollowScrollMode(ScrollMode):
         super().set_play_line(seconds)
         if self.tracker is not None:
             self.tracker.set_buffer(seconds)
+
+    def set_patience(self, patience):
+        super().set_patience(patience)
+        if self.tracker is not None:
+            self.tracker.set_patience(patience)
 
     def update(self, current_time, dt, scroll_speed):
         if self.tracker is None:

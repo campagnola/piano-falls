@@ -82,7 +82,8 @@ class CtrlPanel(QtWidgets.QWidget):
         self.play_line_changed.emit(play_line_seconds)
 
         follow_patience = config['follow_patience']
-        self.follow_patience_slider.setValue(int(round(follow_patience * 100)))
+        # Slider is inverted: left ("Wait") = high patience, right ("Tempo") = low.
+        self.follow_patience_slider.setValue(int(round((1.0 - follow_patience) * 100)))
         # Ensure signal is emitted even if value doesn't change
         self.follow_patience_changed.emit(follow_patience)
 
@@ -110,6 +111,7 @@ class CtrlPanel(QtWidgets.QWidget):
         config['play_line_seconds'] = value
 
     def on_follow_patience_changed(self, value):
-        patience = value / 100.0
+        # Slider is inverted: left ("Wait") = high patience, right ("Tempo") = low.
+        patience = (100 - value) / 100.0
         self.follow_patience_changed.emit(patience)
         config['follow_patience'] = patience

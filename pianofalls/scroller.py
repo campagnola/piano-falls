@@ -445,6 +445,11 @@ class FollowScrollMode(ScrollMode):
             glide_tau=config['follow_glide_tau'],
             patience=self.patience,
             patience_scale=config['follow_patience_scale'],
+            continuation_span=config['follow_continuation_span'],
+            confidence_cap=config['follow_confidence_cap'],
+            confidence_decay_tau=config['follow_confidence_decay_tau'],
+            promote_base=config['follow_promote_base'],
+            promote_gain=config['follow_promote_gain'],
         )
         self.tracker.reset(self.scroller.target_time)
 

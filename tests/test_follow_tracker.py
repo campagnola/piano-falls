@@ -250,6 +250,69 @@ def test_patience_mid_waits_then_continues():
     assert notes[-1].played is False     # abandoned note stays unplayed
 
 
+def test_single_wrong_note_does_not_relocate():
+    """A lone wrong note matching a far-ahead pitch must not relocate the estimate.
+
+    Regression for: 'wrong notes are taken as strong evidence that the player is
+    in a very different part of the music.'
+    """
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            match_window=8.0, continuation_span=2,
+                            promote_base=1.5, promote_gain=1.0,
+                            confidence_decay_tau=100.0)
+    tracker.feed_notes([Event(60, 1.0)])
+    tracker.feed_notes([Event(62, 2.0)])
+    assert tracker.player_pos == 2.0
+
+    # 69 only occurs far ahead (index 5); one stray press must not move us there.
+    tracker.feed_notes([Event(69, 2.3)])
+    assert tracker.player_pos == 2.0
+    assert notes[5].played is False
+
+    # Normal play resumes from where we actually were.
+    tracker.feed_notes([Event(64, 3.0)])
+    assert notes[2].played is True
+    assert tracker.player_pos == 3.0
+
+
+def test_consistent_run_relocates_when_unsure():
+    """When confidence is low, a consistent run in a new region is followed."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            match_window=8.0, continuation_span=2,
+                            promote_base=1.5, promote_gain=1.0,
+                            confidence_decay_tau=100.0)
+    # From the start (no confidence yet), play a consistent run at indices 4, 5.
+    tracker.feed_notes([Event(67, 1.0)])  # index 4 -- seeds candidate, no jump yet
+    assert tracker.player_pos == float('-inf')
+    tracker.feed_notes([Event(69, 2.0)])  # index 5 -- corroborates -> promote
+    assert tracker.player_pos == 6.0
+    assert notes[4].played is True and notes[5].played is True
+
+
+def test_confidence_resists_relocation():
+    """A confident primary demands much more corroboration before relocating."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65),
+             (5.0, 67), (6.0, 69), (7.0, 71)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            match_window=10.0, continuation_span=2,
+                            promote_base=1.5, promote_gain=1.0,
+                            confidence_decay_tau=100.0)
+    tracker.feed_notes([Event(60, 1.0)])
+    tracker.feed_notes([Event(62, 2.0)])
+    tracker.confidence = 5.0  # as if a long correct run had built strong trust
+
+    # The same 2-note far run that relocated above is now rejected (threshold 6.5).
+    tracker.feed_notes([Event(69, 3.0)])  # index 5 -- far jump, seeds candidate
+    tracker.feed_notes([Event(71, 4.0)])  # index 6 -- corroborates but not enough
+    assert tracker.player_pos == 2.0
+    assert notes[5].played is False and notes[6].played is False
+
+
 def test_reset_clears_state():
     """reset re-seeds the head and forgets tempo/match history."""
     notes = make_notes([(1.0, 60), (2.0, 62)])
@@ -259,3 +322,5 @@ def test_reset_clears_state():
     assert tracker.head == 0.5
     assert tracker.player_pos == float('-inf')
     assert tracker.tempo == tracker.nominal_tempo
+    assert tracker.confidence == 0.0
+    assert tracker._cand_index is None

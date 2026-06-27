@@ -29,6 +29,12 @@ default_config = {
     "follow_glide_tau": 0.7,  # seconds; easing time constant when gliding to a stop at a gated note
     "follow_patience": 0.7,  # wait<->tempo tradeoff: 1=wait for every note, 0=hold tempo and skip
     "follow_patience_scale": 1.0,  # seconds; wait timeout at patience=0.5
+    # Follow-mode evidence accumulation (resists relocating on a single wrong note)
+    "follow_continuation_span": 2,  # notes ahead of the gate still counted as ordinary progress
+    "follow_confidence_cap": 5.0,  # max confidence in the current position
+    "follow_confidence_decay_tau": 4.0,  # seconds; decay time constant for confidence/support
+    "follow_promote_base": 1.5,  # candidate support needed to relocate at zero confidence (~2 notes)
+    "follow_promote_gain": 1.0,  # extra support needed per unit of current confidence
 }
 
 

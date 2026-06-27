@@ -59,6 +59,32 @@ no special cases:
   the gate advances and the head resumes -- without rewinding it back up.
 * Deliberate skip: the player plays a *later* note, which matches; ``player_pos``
   jumps forward, the gate jumps past the skipped note, the head resumes.
+
+Evidence accumulation
+---------------------
+A single wrong note must not be able to relocate the estimate to a distant part
+of the piece. So matching does not greedily jump ``player_pos`` to any nearby
+pitch match. Instead we keep a tiny beam of two hypotheses (generalizable to
+more):
+
+* the **primary** -- the trusted position (``player_pos``) with a ``confidence``
+  that grows with each consistent note and decays over time, and
+* one **candidate** -- a probationary alternative suggested by notes that don't
+  continue the primary, with its own accumulating ``support``.
+
+A note that continues the primary (the gate note, or a small skip within
+``continuation_span`` notes) is accepted immediately -- this is ordinary playing.
+A note that fits neither the primary nor near the play position seeds or extends
+the candidate. The candidate is promoted to primary only once its support
+outweighs the trusted primary:
+
+    promote when  cand_support >= promote_base + promote_gain * confidence
+
+so a confident primary demands a longer corroborating run to be overturned, while
+a low-confidence primary (we are unsure where the player is) yields quickly. A
+note that matches nothing in the local window is ignored outright (a true wrong
+note). Large relocations remain out of scope -- the matching window keeps every
+hypothesis local; jumping somewhere far is the mouse's job.
 """
 
 import bisect
@@ -78,7 +104,9 @@ class FollowTracker:
     def __init__(self, notes, *, initial_tempo=1.0, buffer=0.0,
                  match_window=2.0, correction_gain=0.3, tempo_smoothing=0.3,
                  tempo_clamp=(0.25, 4.0), glide_tau=0.7,
-                 patience=1.0, patience_scale=1.0):
+                 patience=1.0, patience_scale=1.0,
+                 continuation_span=2, confidence_cap=5.0,
+                 confidence_decay_tau=4.0, promote_base=2.0, promote_gain=1.0):
         """
         Parameters
         ----------
@@ -112,6 +140,17 @@ class FollowTracker:
         patience_scale : float
             Seconds; sets the wait timeout at the midpoint (``patience = 0.5``
             gives ``T_wait = patience_scale``).
+        continuation_span : int
+            How many notes ahead of the gate still count as ordinary forward
+            progress (a small skip accepted on a single key press). Matches
+            beyond this are treated as relocation evidence, not accepted outright.
+        confidence_cap : float
+            Maximum primary confidence (each consistent note adds 1).
+        confidence_decay_tau : float
+            Seconds; time constant for confidence and candidate-support decay.
+        promote_base, promote_gain : float
+            Promotion threshold ``promote_base + promote_gain * confidence``: the
+            candidate support needed to overturn the trusted primary.
         """
         self.notes = notes
         self._start_times = [n.start_time for n in notes]
@@ -122,6 +161,12 @@ class FollowTracker:
         self.tempo_smoothing = tempo_smoothing
         self.tempo_clamp = tempo_clamp
         self.glide_tau = glide_tau
+
+        self.continuation_span = continuation_span
+        self.confidence_cap = confidence_cap
+        self.confidence_decay_tau = confidence_decay_tau
+        self.promote_base = promote_base
+        self.promote_gain = promote_gain
 
         self.patience_scale = patience_scale
         self.set_patience(patience)
@@ -149,6 +194,14 @@ class FollowTracker:
         self._anchors = deque(maxlen=16)
         # How long the head has been waiting on an overdue, unplayed gate note.
         self._stall_time = 0.0
+
+        # Evidence accumulation (see module docstring "Evidence accumulation").
+        self.confidence = 0.0          # trust in player_pos (the primary)
+        self._cand_index = None        # candidate position (index into self.notes)
+        self._cand_pos = None          # candidate position (song time)
+        self._cand_support = 0.0       # accumulated evidence for the candidate
+        self._cand_notes = []          # notes explained by the candidate (uncommitted)
+        self._last_event_time = None   # real time of the last processed note (for decay)
 
     def set_nominal_tempo(self, tempo):
         """Update the fallback/clamp-centre tempo (from the Speed control).
@@ -193,12 +246,7 @@ class FollowTracker:
         """
         matched = []
         for event in events:
-            note = self._match_one(event.note)
-            if note is None:
-                continue
-            note.played = True
-            matched.append(note)
-            self._record_match(event.perf_counter, note.start_time)
+            matched.extend(self._process_note(event.note, event.perf_counter))
         return matched
 
     def update(self, dt):
@@ -249,19 +297,65 @@ class FollowTracker:
 
     # --- internals -------------------------------------------------------
 
-    def _match_one(self, pitch):
-        """Find the best unplayed note of ``pitch`` near the gate, or None.
+    def _process_note(self, pitch, real_time):
+        """Fold one played note into the estimate; return notes newly marked played.
 
-        Candidates lie in ``[gate.start - match_window, gate.start + match_window]``
-        -- i.e. near where we think the player is, NOT near the play line. Among
-        same-pitch unplayed candidates we pick the one whose start is closest to
-        the gate, so a repeated pitch matches its soonest expected occurrence.
+        Implements the evidence-accumulation logic described in the module
+        docstring: accept ordinary forward progress immediately, but require a
+        corroborating run before relocating to a distant match.
         """
+        self._decay_evidence(real_time)
+
         gate = self._gate_note()
         if gate is None:
-            return None
-        centre = gate.start_time
-        lo = bisect.bisect_left(self._start_times, centre - self.match_window)
+            return []
+        gate_index = self._gate_index
+
+        i = self._find_match_index(pitch, gate_index)
+        if i is None:
+            return []  # nothing of this pitch nearby: a true wrong note, ignore
+        note = self.notes[i]
+
+        # Ordinary forward progress (the gate note or a small skip): accept now.
+        if i <= gate_index + self.continuation_span:
+            note.played = True
+            self.confidence = min(self.confidence + 1.0, self.confidence_cap)
+            # A correct primary note is evidence against the alternative.
+            self._cand_support *= 0.5
+            if self._cand_support < 0.5:
+                self._clear_candidate()
+            self._record_match(real_time, note.start_time)
+            return [note]
+
+        # Otherwise this is a jump: treat it as probationary relocation evidence.
+        if (self._cand_index is not None
+                and self._cand_index < i <= self._cand_index + self.continuation_span):
+            # Extends the existing candidate (a consistent run continues).
+            self._cand_support += 1.0
+            self._cand_index = i
+            self._cand_pos = note.start_time
+            self._cand_notes.append(note)
+        elif self._cand_index is None or self._cand_support <= 1.0:
+            # Seed a fresh candidate (don't disturb a stronger one with a stray).
+            self._cand_index = i
+            self._cand_pos = note.start_time
+            self._cand_support = 1.0
+            self._cand_notes = [note]
+
+        # Promote only once the candidate outweighs the trusted primary.
+        if self._cand_support >= self.promote_base + self.promote_gain * self.confidence:
+            return self._promote_candidate(real_time)
+        return []
+
+    def _find_match_index(self, pitch, gate_index):
+        """Index of the unplayed ``pitch`` note nearest the gate, at/ahead of it.
+
+        Searches ``[gate.start - match_window, gate.start + match_window]`` but
+        only at or after the gate (notes behind the gate are skipped, not
+        rematched). Returns the closest-to-gate occurrence, or None.
+        """
+        centre = self.notes[gate_index].start_time
+        lo = max(gate_index, bisect.bisect_left(self._start_times, centre - self.match_window))
         hi = bisect.bisect_right(self._start_times, centre + self.match_window)
         best = None
         best_dist = float('inf')
@@ -272,8 +366,42 @@ class FollowTracker:
             dist = abs(note.start_time - centre)
             if dist < best_dist:
                 best_dist = dist
-                best = note
+                best = i
         return best
+
+    def _decay_evidence(self, real_time):
+        """Exponentially decay confidence and candidate support since the last note."""
+        if self._last_event_time is not None:
+            elapsed = real_time - self._last_event_time
+            if elapsed > 0:
+                decay = math.exp(-elapsed / self.confidence_decay_tau)
+                self.confidence *= decay
+                self._cand_support *= decay
+                if self._cand_index is not None and self._cand_support < 0.5:
+                    self._clear_candidate()
+        self._last_event_time = real_time
+
+    def _promote_candidate(self, real_time):
+        """Adopt the candidate as the trusted position; return its notes."""
+        notes = self._cand_notes
+        for n in notes:
+            n.played = True
+        self.player_pos = max(self.player_pos, self._cand_pos)
+        self.confidence = self._cand_support
+        self._matched_any = True
+        self._stall_time = 0.0
+        # Don't measure tempo across the relocation jump; start fresh next note.
+        self._prev_anchor = None
+        self._correct_head(self._cand_pos)
+        self._clear_candidate()
+        return notes
+
+    def _clear_candidate(self):
+        """Discard the probationary hypothesis."""
+        self._cand_index = None
+        self._cand_pos = None
+        self._cand_support = 0.0
+        self._cand_notes = []
 
     def _record_match(self, real_time, song_time):
         """Update tempo and player position, and re-align the head, for a match."""

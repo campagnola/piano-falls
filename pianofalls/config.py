@@ -18,9 +18,15 @@ default_config = {
         #  "resolution": [64, 512], "bounds": [10, 501]},
     "autoplay_volume": 80,  # 0-100 percentage
     "autoplay_volume_randomness": 10,  # 0-100 percentage of volume variation
-    "scroll_mode": "wait",  # 'wait' or 'tempo'
+    "scroll_mode": "wait",  # 'wait', 'tempo', or 'follow'
     "play_line_seconds": 0.0,  # vertical offset of play line from bottom, in seconds at 100% zoom
     "stale_threshold_days": 30,  # Days after which unused song metadata is considered stale
+    # Follow Player mode tuning (see follow_tracker.FollowTracker)
+    "follow_match_window": 2.0,  # seconds ahead of the head to search for a matching note
+    "follow_correction_gain": 0.3,  # fraction of head/player error closed per match
+    "follow_tempo_smoothing": 0.3,  # EMA weight for newly measured tempo
+    "follow_tempo_clamp": [0.25, 4.0],  # min/max tempo as multiples of the Speed setting
+    "follow_glide_tau": 0.7,  # seconds; easing time constant when gliding to a stop at a gated note
 }
 
 

@@ -32,6 +32,7 @@ class CtrlPanel(QtWidgets.QWidget):
         self.scroll_mode_combo = QtWidgets.QComboBox()
         self.scroll_mode_combo.addItem('Wait for Player', 'wait')
         self.scroll_mode_combo.addItem('Constant Tempo', 'tempo')
+        self.scroll_mode_combo.addItem('Follow Player', 'follow')
         self.layout.addWidget(self.scroll_mode_combo)
 
         self.play_line_label = QtWidgets.QLabel('Play Line:')

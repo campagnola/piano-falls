@@ -1,0 +1,216 @@
+"""Scenario tests for the Follow Player tracking algorithm.
+
+FollowTracker is pure (no Qt / MIDI), so we drive it directly with synthetic
+note lists and hand-built note-on event streams, simulating the per-tick update
+loop that scroller.py runs in real time.
+"""
+
+from pianofalls.follow_tracker import FollowTracker
+from pianofalls.song import Note, Pitch
+
+
+def make_notes(specs):
+    """Build a start_time-sorted note list from (start_time, midi_note) specs."""
+    notes = [Note(pitch=Pitch(m), start_time=t, duration=0.4) for t, m in specs]
+    notes.sort(key=lambda n: (n.start_time, n.pitch.midi_note))
+    return notes
+
+
+class Event:
+    """Minimal stand-in for a MidiMessage note-on (pitch + real timestamp)."""
+    def __init__(self, note, perf_counter):
+        self.note = note
+        self.perf_counter = perf_counter
+
+
+def simulate(tracker, events, duration, dt=0.01):
+    """Run the tracker tick-by-tick, injecting events at their scheduled times.
+
+    Returns a list of (time, head) samples covering the whole timeline.
+    """
+    events = sorted(events)
+    samples = []
+    t = 0.0
+    ei = 0
+    while t < duration:
+        due = []
+        while ei < len(events) and events[ei][0] <= t + 1e-9:
+            time, midi = events[ei]
+            due.append(Event(note=midi, perf_counter=time))
+            ei += 1
+        if due:
+            tracker.feed_notes(due)
+        tracker.update(dt)
+        samples.append((t, tracker.head))
+        t += dt
+    return samples
+
+
+def head_at(samples, t):
+    """Return the head value sampled nearest to time t."""
+    return min(samples, key=lambda s: abs(s[0] - t))[1]
+
+
+def test_no_input_waits_at_first_note():
+    """With no key presses the head scrolls to the first note and stops there."""
+    notes = make_notes([(2.0, 60)])
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    samples = simulate(tracker, events=[], duration=5.0)
+    assert 1.9 < tracker.head < 2.05  # eased to a stop at the first note
+    assert notes[0].played is False
+    assert max(h for _, h in samples) <= 2.01  # never overshoots the gate
+
+
+def test_steady_tempo_tracks_player():
+    """Playing each note on time keeps the head tracking the player at tempo 1."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    events = [(t, m) for t, m in specs]  # played exactly on time
+    simulate(tracker, events, duration=5.5)
+    # All notes matched, head has tracked forward to the final note, tempo ~ 1.
+    assert all(n.played for n in notes)
+    assert 4.6 < tracker.head < 5.6
+    assert 0.8 < tracker.tempo < 1.2
+
+
+def test_isolated_missed_note_stops_at_bottom_then_resumes():
+    """A single skipped note parks at the bottom; a late hit resumes without rewind."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64)]
+    notes = make_notes(specs)
+    buffer = 1.0
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=buffer)
+    # Play notes 1 and 2 on time, then note 3 late at t=5.
+    events = [(1.0, 60), (2.0, 62), (5.0, 64)]
+    samples = simulate(tracker, events, duration=7.0)
+
+    # Before the late hit the head eased to a stop at note3.start + buffer (bottom).
+    assert abs(head_at(samples, 4.9) - (3.0 + buffer)) < 0.1
+    # Head never rewinds anywhere on the timeline.
+    heads = [h for _, h in samples]
+    assert all(b >= a - 1e-9 for a, b in zip(heads, heads[1:]))
+    # The late note eventually registers and the head moves on past the cap.
+    assert notes[-1].played is True
+    assert tracker.head > 3.0 + buffer
+
+
+def test_deliberate_skip_advances_past_unplayed_note():
+    """Playing a later note skips an intervening one, which stays unplayed."""
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65)]
+    notes = make_notes(specs)  # note3 = (3.0, 64), note4 = (4.0, 65)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    # Play 1, 2, then note4's pitch (65) when note3 was due -> skip note3.
+    events = [(1.0, 60), (2.0, 62), (3.0, 65)]
+    simulate(tracker, events, duration=5.0)
+
+    note3 = next(n for n in notes if n.pitch.midi_note == 64)
+    note4 = next(n for n in notes if n.pitch.midi_note == 65)
+    assert note3.played is False  # skipped, stays unplayed (white)
+    assert note4.played is True
+    assert tracker.head > 3.0  # resumed past the skipped note
+
+
+def test_wrong_note_is_ignored():
+    """A press with no nearby matching pitch leaves the head untouched."""
+    specs = [(1.0, 60), (2.0, 62)]
+    base_events = [(1.0, 60)]
+    extra_events = base_events + [(1.5, 99)]  # 99 is not in the score
+
+    notes_a = make_notes(specs)
+    tracker_a = FollowTracker(notes_a, initial_tempo=1.0, buffer=0.0)
+    samples_a = simulate(tracker_a, base_events, duration=3.0)
+
+    notes_b = make_notes(specs)
+    tracker_b = FollowTracker(notes_b, initial_tempo=1.0, buffer=0.0)
+    samples_b = simulate(tracker_b, extra_events, duration=3.0)
+
+    # The wrong note matched nothing, so the trajectories are identical.
+    assert [h for _, h in samples_a] == [h for _, h in samples_b]
+    assert all(not n.played for n in notes_b if n.pitch.midi_note == 62)
+
+
+def test_partial_chord_is_tolerant():
+    """Missing one chord note does not block forever; the head moves on."""
+    specs = [(1.0, 60), (1.0, 64), (1.0, 67), (2.0, 72)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    # Play two of the three chord notes, then the following note.
+    events = [(1.0, 60), (1.05, 67), (2.0, 72)]
+    simulate(tracker, events, duration=4.0)
+
+    missed = next(n for n in notes if n.pitch.midi_note == 64)
+    following = next(n for n in notes if n.pitch.midi_note == 72)
+    assert missed.played is False  # the un-played chord note stays unplayed
+    assert following.played is True
+    assert tracker.head > 2.0  # advanced past the chord rather than stalling
+
+
+def test_tempo_speeds_up_with_player():
+    """An accelerating player drags the estimated tempo up and the head keeps pace."""
+    # Notes one song-second apart; player plays them every 0.5 real-seconds (2x).
+    specs = [(float(k), 60 + k) for k in range(1, 7)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    events = [(0.5 * k, 60 + k) for k in range(1, 7)]  # song time k at real time 0.5k
+    simulate(tracker, events, duration=3.5)
+
+    assert all(n.played for n in notes)
+    assert 1.5 < tracker.tempo < 2.5  # converged toward the player's 2x tempo
+    assert 5.0 < tracker.head < 6.5   # head kept up with the player
+
+
+def test_repeated_pitch_matches_gate_not_play_line():
+    """A repeated pitch is matched to the next expected note, not one near the head.
+
+    Regression for: with a non-zero play line the head leads the player, so a
+    repeated pitch must be matched relative to where we think the player is (the
+    gate), not relative to the drifted play line -- otherwise playing the first
+    note would jump several notes ahead.
+    """
+    specs = [(1.0, 60), (2.0, 60), (3.0, 60), (4.0, 62)]  # 60 repeats three times
+    notes = make_notes(specs)
+    buffer = 1.0
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=buffer)
+    # Wait (head glides until the first note sits at the bottom, i.e. head -> 2.0),
+    # then play pitch 60 exactly once.
+    samples = simulate(tracker, [(3.0, 60)], duration=4.0)
+
+    first = notes[0]   # (1.0, 60)
+    second = notes[1]  # (2.0, 60)
+    assert first.played is True       # matched the gate, the soonest occurrence
+    assert second.played is False     # not the repetition sitting near the play line
+    # The head must not race ahead: it advances at most to the new gate + buffer.
+    assert tracker.head < second.start_time + buffer + 0.1
+
+
+def test_glides_to_a_stop():
+    """The head decelerates into its stop rather than holding full speed then halting.
+
+    Regression for: 'doesn't glide to a stop, it just maintains full speed until
+    stopping suddenly.'
+    """
+    notes = make_notes([(5.0, 60)])
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0, glide_tau=0.7)
+    dt = 0.01
+    samples = simulate(tracker, events=[], duration=6.0, dt=dt)
+    heads = [h for _, h in samples]
+
+    def speed_near(t):
+        i = int(t / dt)
+        return heads[i] - heads[i - 1]
+
+    mid_speed = speed_near(2.0)        # well before the stop: ~ tempo * dt
+    near_stop_speed = speed_near(4.9)  # just before the note reaches the bottom
+    assert near_stop_speed < 0.5 * mid_speed  # clearly decelerating
+    assert abs(tracker.head - 5.0) < 0.1       # eased to (asymptotic) rest at the note
+
+
+def test_reset_clears_state():
+    """reset re-seeds the head and forgets tempo/match history."""
+    notes = make_notes([(1.0, 60), (2.0, 62)])
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+    simulate(tracker, [(1.0, 60)], duration=1.5)
+    tracker.reset(0.5)
+    assert tracker.head == 0.5
+    assert tracker.player_pos == float('-inf')
+    assert tracker.tempo == tracker.nominal_tempo

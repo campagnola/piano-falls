@@ -3,6 +3,7 @@ import threading, math, time, random
 from .qt import QtCore
 import atexit
 from .config import config
+from .follow_tracker import FollowTracker
 
 
 class TimeScroller(QtCore.QObject):
@@ -20,6 +21,7 @@ class TimeScroller(QtCore.QObject):
         self.scroll_speed = 1.0 # how quickly to scroll in song seconds per real second
         self.scrolling = False
         self.scroll_mode = None
+        self.play_line_seconds = 0.0  # play-line offset; used by follow mode as the late-note buffer
 
         self.set_scroll_mode('wait')
 
@@ -67,6 +69,7 @@ class TimeScroller(QtCore.QObject):
             self.scroll_mode.autoplay_volume = old_volume
         if old_midi_output is not None:
             self.scroll_mode.midi_output = old_midi_output
+        self.scroll_mode.set_play_line(self.play_line_seconds)
 
     def set_track_modes(self, track_modes):
         """Set the track modes for the current scroll mode"""
@@ -108,6 +111,15 @@ class TimeScroller(QtCore.QObject):
         """Set autoplay volume (0.0-1.0)"""
         if hasattr(self.scroll_mode, 'set_autoplay_volume'):
             self.scroll_mode.set_autoplay_volume(volume)
+
+    def set_play_line(self, seconds):
+        """Set the play-line offset, forwarding it to the scroll mode.
+
+        Follow mode uses this as the buffer below the play line within which a
+        late note may linger before the head stops waiting for it.
+        """
+        self.play_line_seconds = seconds
+        self.scroll_mode.set_play_line(seconds)
 
     def on_midi_message(self, midi_input, msg):
         self.scroll_mode.on_midi_message(msg)
@@ -163,6 +175,7 @@ class ScrollMode:
         # Autoplay settings
         self.midi_output = None
         self.autoplay_volume = 1.0  # 0.0-1.0 scale factor
+        self.play_line_seconds = 0.0  # play-line offset (used by follow mode)
         self.autoplay_volume_randomness = config['autoplay_volume_randomness'] / 100.0  # 0.0-1.0 scale
         self.active_autoplay_notes = {}  # Map note_id -> note object for fast lookup
 
@@ -215,6 +228,10 @@ class ScrollMode:
     def set_autoplay_volume(self, volume):
         """Set autoplay volume scale (0.0-1.0)"""
         self.autoplay_volume = volume
+
+    def set_play_line(self, seconds):
+        """Set the play-line offset. Most modes ignore it; follow mode uses it."""
+        self.play_line_seconds = seconds
 
     def reset_future_notes_played(self):
         """Reset played state of future notes based on current time and track modes
@@ -382,11 +399,76 @@ class WaitScrollMode(ScrollMode):
 
 
 class FollowScrollMode(ScrollMode):
-    def update(self, current_time, dt, scroll_speed):
-        self.check_midi()
+    """Scroll to follow the player's own tempo.
 
-        recent_keys = {msg.note:msg for msg in self.recent_midi if msg.type == 'note_on'}
-        # use BLAST to predict where we are in the song, based on recent midi input events
-        return current_time + dt * scroll_speed
-    
+    This mode is a thin adapter: all of the tracking logic lives in the Qt-free
+    :class:`FollowTracker` (see follow_tracker.py), which estimates the play head
+    from matched MIDI note-on events. This class wires that tracker to the song,
+    the track modes, the MIDI stream, the play-line buffer and the display.
+    """
+
+    def __init__(self, scroller):
+        self.tracker = None  # built once a song is set
+        super().__init__(scroller)
+
+    def _build_tracker(self):
+        """(Re)create the tracker for the current song and track modes.
+
+        Only notes on 'player' tracks participate in matching and gating; the
+        head is seeded at the scroller's current target time.
+        """
+        if self.song is None:
+            self.tracker = None
+            return
+        player_notes = [n for n in self.song.notes
+                        if self.track_modes.get((n.part, n.staff), 'player') == 'player']
+        self.tracker = FollowTracker(
+            player_notes,
+            initial_tempo=self.scroller.scroll_speed,
+            buffer=self.play_line_seconds,
+            match_window=config['follow_match_window'],
+            correction_gain=config['follow_correction_gain'],
+            tempo_smoothing=config['follow_tempo_smoothing'],
+            tempo_clamp=tuple(config['follow_tempo_clamp']),
+            glide_tau=config['follow_glide_tau'],
+        )
+        self.tracker.reset(self.scroller.target_time)
+
+    def set_song(self, song):
+        super().set_song(song)
+        self._build_tracker()
+
+    def set_time(self, new_time):
+        super().set_time(new_time)
+        if self.tracker is not None:
+            self.tracker.reset(new_time)
+
+    def set_track_modes(self, track_modes):
+        super().set_track_modes(track_modes)
+        self._build_tracker()
+
+    def set_play_line(self, seconds):
+        super().set_play_line(seconds)
+        if self.tracker is not None:
+            self.tracker.set_buffer(seconds)
+
+    def update(self, current_time, dt, scroll_speed):
+        if self.tracker is None:
+            return current_time
+
+        # Feed real key presses (note-on with velocity > 0) to the tracker.
+        messages = self.check_midi()
+        presses = [m for m in messages if m.type == 'note_on' and m.velocity > 0]
+        self.tracker.set_nominal_tempo(scroll_speed)
+        matched = self.tracker.feed_notes(presses)
+        if matched:
+            self.scroller.display_model.notify_notes_played()
+
+        new_time = self.tracker.update(dt)
+
+        # Autoplay tracks still sound, driven by the tracker's head.
+        self.handle_autoplay(new_time)
+
+        return new_time
+
 

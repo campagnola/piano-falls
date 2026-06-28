@@ -282,7 +282,7 @@ def test_single_wrong_note_does_not_relocate():
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
                             match_window=8.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
-                            confidence_decay_tau=100.0)
+                            confidence_decay_tau=100.0, relocation_scale=1000.0)
     tracker.feed_notes([Event(60, 1.0)])
     tracker.feed_notes([Event(62, 2.0)])
     assert tracker.player_pos == 2.0
@@ -305,13 +305,49 @@ def test_consistent_run_relocates_when_unsure():
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
                             match_window=8.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
-                            confidence_decay_tau=100.0)
+                            confidence_decay_tau=100.0, relocation_scale=1000.0)
     # From the start (no confidence yet), play a consistent run at indices 4, 5.
     tracker.feed_notes([Event(67, 1.0)])  # index 4 -- seeds candidate, no jump yet
     assert tracker.player_pos == float('-inf')
     tracker.feed_notes([Event(69, 2.0)])  # index 5 -- corroborates -> promote
     assert tracker.player_pos == 6.0
     assert notes[4].played is True and notes[5].played is True
+
+
+def test_far_candidate_resisted_by_distance():
+    """A couple of notes matching a far region must not relocate the play head.
+
+    Regression for: 'it jumped way too far ahead for a couple of missed notes.'
+    The candidate run is identical in both trackers; only the distance discount
+    differs, so this isolates the distance weighting.
+    """
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65),
+             (5.0, 67), (6.0, 69), (7.0, 71)]
+
+    # promote_gain=0 isolates distance: the confidence term is held out, so the
+    # only difference between the two trackers is the distance discount.
+    def build(relocation_scale):
+        notes = make_notes(specs)
+        t = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                          match_window=10.0, continuation_window=1.5,
+                          promote_base=1.5, promote_gain=0.0,
+                          confidence_decay_tau=100.0, relocation_scale=relocation_scale)
+        t.feed_notes([Event(60, 1.0)])
+        t.feed_notes([Event(62, 2.0)])  # primary at index 1 (start 2)
+        # 69, 71 are indices 5, 6 (starts 6, 7) -- far beyond the continuation zone.
+        t.feed_notes([Event(69, 3.0)])
+        t.feed_notes([Event(71, 4.0)])
+        return t, notes
+
+    # With distance discounting on, the far 2-note run does not promote.
+    tracker, notes = build(relocation_scale=0.5)
+    assert tracker.player_pos == 2.0
+    assert notes[5].played is False and notes[6].played is False
+
+    # Without the discount (large scale), the identical run relocates -- confirming
+    # distance is what blocks it, not the rest of the machinery.
+    loose, _ = build(relocation_scale=1000.0)
+    assert loose.player_pos == 7.0
 
 
 def test_confidence_resists_relocation():
@@ -322,7 +358,7 @@ def test_confidence_resists_relocation():
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
                             match_window=10.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
-                            confidence_decay_tau=100.0)
+                            confidence_decay_tau=100.0, relocation_scale=1000.0)
     tracker.feed_notes([Event(60, 1.0)])
     tracker.feed_notes([Event(62, 2.0)])
     tracker.confidence = 5.0  # as if a long correct run had built strong trust

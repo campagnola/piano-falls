@@ -86,6 +86,18 @@ a low-confidence primary (we are unsure where the player is) yields quickly. A
 note that matches nothing in the local window is ignored outright (a true wrong
 note). Large relocations remain out of scope -- the matching window keeps every
 hypothesis local; jumping somewhere far is the mouse's job.
+
+Two further safeguards keep the primary properly favoured, especially when the
+music repeats (so a candidate elsewhere can match the player just as well):
+
+* **Distance discounting.** Each note corroborating the candidate is worth less
+  the farther the candidate sits beyond the continuation zone (``relocation_scale``).
+  A near relocation needs only a note or two; a far one needs a long, consistent
+  run. So a couple of stray notes cannot fling the play head across the piece.
+* **Incumbency.** Matching always prefers the occurrence nearest the gate, and a
+  note consistent with the primary is taken as primary progress (never seeds a
+  competing candidate). Combined with the confidence margin above, a repeat of
+  the current material is followed in place rather than treated as a jump.
 """
 
 import bisect
@@ -107,7 +119,8 @@ class FollowTracker:
                  tempo_clamp=(0.25, 4.0), glide_tau=0.7,
                  patience=1.0, patience_scale=1.0,
                  continuation_window=1.5, confidence_cap=5.0,
-                 confidence_decay_tau=4.0, promote_base=1.5, promote_gain=1.0):
+                 confidence_decay_tau=4.0, promote_base=1.5, promote_gain=1.0,
+                 relocation_scale=0.5):
         """
         Parameters
         ----------
@@ -153,6 +166,10 @@ class FollowTracker:
         promote_base, promote_gain : float
             Promotion threshold ``promote_base + promote_gain * confidence``: the
             candidate support needed to overturn the trusted primary.
+        relocation_scale : float
+            Song-seconds; how quickly a candidate's per-note worth decays with
+            distance beyond the continuation window. Smaller = far guesses are
+            discounted harder (need more corroboration to relocate).
         """
         self.notes = notes
         self._start_times = [n.start_time for n in notes]
@@ -169,6 +186,7 @@ class FollowTracker:
         self.confidence_decay_tau = confidence_decay_tau
         self.promote_base = promote_base
         self.promote_gain = promote_gain
+        self.relocation_scale = relocation_scale
 
         self.patience_scale = patience_scale
         self.set_patience(patience)
@@ -202,6 +220,7 @@ class FollowTracker:
         self._cand_index = None        # candidate position (index into self.notes)
         self._cand_pos = None          # candidate position (song time)
         self._cand_support = 0.0       # accumulated evidence for the candidate
+        self._cand_weight = 0.0        # per-note support (distance-discounted)
         self._cand_notes = []          # notes explained by the candidate (uncommitted)
         self._last_event_time = None   # real time of the last processed note (for decay)
 
@@ -326,24 +345,28 @@ class FollowTracker:
             self.confidence = min(self.confidence + 1.0, self.confidence_cap)
             # A correct primary note is evidence against the alternative.
             self._cand_support *= 0.5
-            if self._cand_support < 0.5:
+            if self._cand_index is not None and self._cand_support < 0.5 * self._cand_weight:
                 self._clear_candidate()
             self._record_match(real_time, note.start_time)
             return [note]
 
         # Otherwise this is a jump: treat it as probationary relocation evidence.
+        # Each supporting note is worth less the farther the guess is from where
+        # we think the player is, so a distant candidate needs far more
+        # corroboration than a near one before it can overturn the primary.
         if (self._cand_pos is not None
                 and self._cand_pos - 1e-6 <= note.start_time <= self._cand_pos + self.continuation_window):
             # Extends the existing candidate (a consistent run, or its chord).
-            self._cand_support += 1.0
+            self._cand_support += self._cand_weight
             self._cand_index = i
             self._cand_pos = max(self._cand_pos, note.start_time)
             self._cand_notes.append(note)
-        elif self._cand_index is None or self._cand_support <= 1.0:
+        elif self._cand_index is None or self._cand_support <= self._cand_weight:
             # Seed a fresh candidate (don't disturb a stronger one with a stray).
             self._cand_index = i
             self._cand_pos = note.start_time
-            self._cand_support = 1.0
+            self._cand_weight = self._relocation_weight(note.start_time, gate.start_time)
+            self._cand_support = self._cand_weight
             self._cand_notes = [note]
 
         # Promote only once the candidate outweighs the trusted primary.
@@ -373,6 +396,17 @@ class FollowTracker:
                 best = i
         return best
 
+    def _relocation_weight(self, target_pos, gate_start):
+        """How much each note corroborating a relocation to ``target_pos`` is worth.
+
+        A jump within the ordinary continuation zone is worth a full note; beyond
+        it the weight decays exponentially with the extra distance, so a far guess
+        accrues evidence slowly and must be confirmed by many consistent notes
+        before it can overturn the trusted primary.
+        """
+        excess = (target_pos - gate_start) - self.continuation_window
+        return math.exp(-max(0.0, excess) / self.relocation_scale)
+
     def _decay_evidence(self, real_time):
         """Exponentially decay confidence and candidate support since the last note."""
         if self._last_event_time is not None:
@@ -381,7 +415,9 @@ class FollowTracker:
                 decay = math.exp(-elapsed / self.confidence_decay_tau)
                 self.confidence *= decay
                 self._cand_support *= decay
-                if self._cand_index is not None and self._cand_support < 0.5:
+                # Drop a candidate once it has decayed below half a single note's
+                # worth (i.e. gone unreinforced long enough to be stale).
+                if self._cand_index is not None and self._cand_support < 0.5 * self._cand_weight:
                     self._clear_candidate()
         self._last_event_time = real_time
 
@@ -405,6 +441,7 @@ class FollowTracker:
         self._cand_index = None
         self._cand_pos = None
         self._cand_support = 0.0
+        self._cand_weight = 0.0
         self._cand_notes = []
 
     def _record_match(self, real_time, song_time):

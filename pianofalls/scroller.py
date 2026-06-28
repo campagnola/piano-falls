@@ -450,6 +450,7 @@ class FollowScrollMode(ScrollMode):
             confidence_decay_tau=config['follow_confidence_decay_tau'],
             promote_base=config['follow_promote_base'],
             promote_gain=config['follow_promote_gain'],
+            relocation_scale=config['follow_relocation_scale'],
         )
         self.tracker.reset(self.scroller.target_time)
 

@@ -35,6 +35,7 @@ default_config = {
     "follow_confidence_decay_tau": 4.0,  # seconds; decay time constant for confidence/support
     "follow_promote_base": 1.5,  # candidate support needed to relocate at zero confidence (~2 notes)
     "follow_promote_gain": 1.0,  # extra support needed per unit of current confidence
+    "follow_relocation_scale": 0.5,  # song-seconds; how fast a candidate's per-note worth decays with distance
 }
 
 

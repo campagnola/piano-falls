@@ -250,6 +250,27 @@ def test_patience_mid_waits_then_continues():
     assert notes[-1].played is False     # abandoned note stays unplayed
 
 
+def test_large_chord_accepts_any_order():
+    """Every note of a large chord is accepted regardless of order.
+
+    Regression for: the top note of a 4-note chord (e.g. the opening
+    [G3 B3 E4 B4] of Chopin Op.28 No.4) only counted if played last, because
+    continuation was measured in note-index span rather than song-time.
+    """
+    # Opening chord, then a following note. All four chord notes share start 0.
+    chord = [(0.0, 55), (0.0, 59), (0.0, 64), (0.0, 71)]  # G3 B3 E4 B4
+    notes = make_notes(chord + [(1.0, 60)])
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
+
+    # Play the chord top-down (worst case for the old index-based window).
+    for pitch in (71, 64, 59, 55):
+        tracker.feed_notes([Event(pitch, 0.0)])
+
+    for n in notes:
+        if n.start_time == 0.0:
+            assert n.played is True, f"chord note {n.pitch.midi_note} not counted"
+
+
 def test_single_wrong_note_does_not_relocate():
     """A lone wrong note matching a far-ahead pitch must not relocate the estimate.
 
@@ -259,7 +280,7 @@ def test_single_wrong_note_does_not_relocate():
     specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=8.0, continuation_span=2,
+                            match_window=8.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0)
     tracker.feed_notes([Event(60, 1.0)])
@@ -282,7 +303,7 @@ def test_consistent_run_relocates_when_unsure():
     specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=8.0, continuation_span=2,
+                            match_window=8.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0)
     # From the start (no confidence yet), play a consistent run at indices 4, 5.
@@ -299,7 +320,7 @@ def test_confidence_resists_relocation():
              (5.0, 67), (6.0, 69), (7.0, 71)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=10.0, continuation_span=2,
+                            match_window=10.0, continuation_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0)
     tracker.feed_notes([Event(60, 1.0)])

@@ -72,8 +72,9 @@ more):
 * one **candidate** -- a probationary alternative suggested by notes that don't
   continue the primary, with its own accumulating ``support``.
 
-A note that continues the primary (the gate note, or a small skip within
-``continuation_span`` notes) is accepted immediately -- this is ordinary playing.
+A note that continues the primary (the gate note, the rest of its chord, or a
+small skip within ``continuation_window`` song-seconds) is accepted immediately
+-- this is ordinary playing.
 A note that fits neither the primary nor near the play position seeds or extends
 the candidate. The candidate is promoted to primary only once its support
 outweighs the trusted primary:
@@ -105,8 +106,8 @@ class FollowTracker:
                  match_window=2.0, correction_gain=0.3, tempo_smoothing=0.3,
                  tempo_clamp=(0.25, 4.0), glide_tau=0.7,
                  patience=1.0, patience_scale=1.0,
-                 continuation_span=2, confidence_cap=5.0,
-                 confidence_decay_tau=4.0, promote_base=2.0, promote_gain=1.0):
+                 continuation_window=1.5, confidence_cap=5.0,
+                 confidence_decay_tau=4.0, promote_base=1.5, promote_gain=1.0):
         """
         Parameters
         ----------
@@ -140,9 +141,10 @@ class FollowTracker:
         patience_scale : float
             Seconds; sets the wait timeout at the midpoint (``patience = 0.5``
             gives ``T_wait = patience_scale``).
-        continuation_span : int
-            How many notes ahead of the gate still count as ordinary forward
-            progress (a small skip accepted on a single key press). Matches
+        continuation_window : float
+            Song-seconds ahead of the gate that still count as ordinary forward
+            progress: the gate note, the rest of its chord (all at the same start
+            time, hence measured in time not note count), or a small skip. Matches
             beyond this are treated as relocation evidence, not accepted outright.
         confidence_cap : float
             Maximum primary confidence (each consistent note adds 1).
@@ -162,7 +164,7 @@ class FollowTracker:
         self.tempo_clamp = tempo_clamp
         self.glide_tau = glide_tau
 
-        self.continuation_span = continuation_span
+        self.continuation_window = continuation_window
         self.confidence_cap = confidence_cap
         self.confidence_decay_tau = confidence_decay_tau
         self.promote_base = promote_base
@@ -316,8 +318,10 @@ class FollowTracker:
             return []  # nothing of this pitch nearby: a true wrong note, ignore
         note = self.notes[i]
 
-        # Ordinary forward progress (the gate note or a small skip): accept now.
-        if i <= gate_index + self.continuation_span:
+        # Ordinary forward progress: the gate note, the rest of its chord (all at
+        # the same start time), or a small skip ahead. Measured in song-time so
+        # that a chord of any size counts as one position, not several. Accept now.
+        if note.start_time - gate.start_time <= self.continuation_window:
             note.played = True
             self.confidence = min(self.confidence + 1.0, self.confidence_cap)
             # A correct primary note is evidence against the alternative.
@@ -328,12 +332,12 @@ class FollowTracker:
             return [note]
 
         # Otherwise this is a jump: treat it as probationary relocation evidence.
-        if (self._cand_index is not None
-                and self._cand_index < i <= self._cand_index + self.continuation_span):
-            # Extends the existing candidate (a consistent run continues).
+        if (self._cand_pos is not None
+                and self._cand_pos - 1e-6 <= note.start_time <= self._cand_pos + self.continuation_window):
+            # Extends the existing candidate (a consistent run, or its chord).
             self._cand_support += 1.0
             self._cand_index = i
-            self._cand_pos = note.start_time
+            self._cand_pos = max(self._cand_pos, note.start_time)
             self._cand_notes.append(note)
         elif self._cand_index is None or self._cand_support <= 1.0:
             # Seed a fresh candidate (don't disturb a stronger one with a stray).

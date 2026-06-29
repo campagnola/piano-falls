@@ -94,20 +94,30 @@ def test_isolated_missed_note_stops_at_bottom_then_resumes():
     assert tracker.head > 3.0 + buffer
 
 
-def test_deliberate_skip_advances_past_unplayed_note():
-    """Playing a later note skips an intervening one, which stays unplayed."""
-    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65)]
-    notes = make_notes(specs)  # note3 = (3.0, 64), note4 = (4.0, 65)
-    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
-    # Play 1, 2, then note4's pitch (65) when note3 was due -> skip note3.
-    events = [(1.0, 60), (2.0, 62), (3.0, 65)]
-    simulate(tracker, events, duration=5.0)
+def test_deliberate_skip_needs_corroboration_then_advances():
+    """A skip is not taken on one note; a corroborating run then advances past it.
 
+    A single later note could be a mistake, so it no longer jumps the head. Once a
+    consistent run confirms the new position, the skipped note is left behind.
+    """
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            relocation_scale=2.0, promote_base=1.0, promote_gain=0.0,
+                            confidence_decay_tau=100.0)
     note3 = next(n for n in notes if n.pitch.midi_note == 64)
     note4 = next(n for n in notes if n.pitch.midi_note == 65)
-    assert note3.played is False  # skipped, stays unplayed (white)
+
+    tracker.feed_notes([Event(60, 1.0)])
+    tracker.feed_notes([Event(62, 2.0)])
+    tracker.feed_notes([Event(65, 3.0)])  # note4 -- one note past the gate; not enough
+    assert note4.played is False
+    assert tracker.player_pos == 2.0
+
+    tracker.feed_notes([Event(67, 4.0)])  # note5 -- corroborates the relocation
+    assert note3.played is False          # skipped, stays unplayed (white)
     assert note4.played is True
-    assert tracker.head > 3.0  # resumed past the skipped note
+    assert tracker.player_pos == 5.0
 
 
 def test_wrong_note_is_ignored():
@@ -130,19 +140,23 @@ def test_wrong_note_is_ignored():
 
 
 def test_partial_chord_is_tolerant():
-    """Missing one chord note does not block forever; the head moves on."""
-    specs = [(1.0, 60), (1.0, 64), (1.0, 67), (2.0, 72)]
+    """Missing one chord note does not block forever; a continuing run moves on."""
+    specs = [(1.0, 60), (1.0, 64), (1.0, 67), (2.0, 72), (3.0, 74)]
     notes = make_notes(specs)
-    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
-    # Play two of the three chord notes, then the following note.
-    events = [(1.0, 60), (1.05, 67), (2.0, 72)]
-    simulate(tracker, events, duration=4.0)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
+                            relocation_scale=2.0, promote_base=1.0, promote_gain=0.0,
+                            confidence_decay_tau=100.0)
+    # Play two of the three chord notes, then continue with the next two notes.
+    tracker.feed_notes([Event(60, 1.0)])
+    tracker.feed_notes([Event(67, 1.05)])
+    tracker.feed_notes([Event(72, 2.0)])  # past the missed chord note -- candidate
+    tracker.feed_notes([Event(74, 3.0)])  # corroborates -> move on
 
     missed = next(n for n in notes if n.pitch.midi_note == 64)
     following = next(n for n in notes if n.pitch.midi_note == 72)
     assert missed.played is False  # the un-played chord note stays unplayed
     assert following.played is True
-    assert tracker.head > 2.0  # advanced past the chord rather than stalling
+    assert tracker.player_pos >= 2.0  # advanced past the chord rather than stalling
 
 
 def test_tempo_speeds_up_with_player():
@@ -271,6 +285,26 @@ def test_large_chord_accepts_any_order():
             assert n.played is True, f"chord note {n.pitch.midi_note} not counted"
 
 
+def test_near_future_mistake_does_not_jump():
+    """A lone mistake matching a near-future note must not jump the head ahead.
+
+    Regression for: 'random jumps ahead when a mistake happens to look like
+    something in the near future.' Previously any match within the continuation
+    window was accepted on a single note; now even a near skip needs evidence.
+    """
+    specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65)]
+    notes = make_notes(specs)
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)  # default knobs
+    tracker.feed_notes([Event(60, 1.0)])
+    tracker.feed_notes([Event(62, 2.0)])
+    assert tracker.player_pos == 2.0
+
+    # One stray press matching note4 (1s ahead) -- a near-future note.
+    tracker.feed_notes([Event(65, 2.5)])
+    assert tracker.player_pos == 2.0
+    assert notes[3].played is False
+
+
 def test_single_wrong_note_does_not_relocate():
     """A lone wrong note matching a far-ahead pitch must not relocate the estimate.
 
@@ -280,7 +314,7 @@ def test_single_wrong_note_does_not_relocate():
     specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=8.0, continuation_window=1.5,
+                            match_window=8.0, chain_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0, relocation_scale=1000.0)
     tracker.feed_notes([Event(60, 1.0)])
@@ -303,7 +337,7 @@ def test_consistent_run_relocates_when_unsure():
     specs = [(1.0, 60), (2.0, 62), (3.0, 64), (4.0, 65), (5.0, 67), (6.0, 69)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=8.0, continuation_window=1.5,
+                            match_window=8.0, chain_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0, relocation_scale=1000.0)
     # From the start (no confidence yet), play a consistent run at indices 4, 5.
@@ -329,7 +363,7 @@ def test_far_candidate_resisted_by_distance():
     def build(relocation_scale):
         notes = make_notes(specs)
         t = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                          match_window=10.0, continuation_window=1.5,
+                          match_window=10.0, chain_window=1.5,
                           promote_base=1.5, promote_gain=0.0,
                           confidence_decay_tau=100.0, relocation_scale=relocation_scale)
         t.feed_notes([Event(60, 1.0)])
@@ -356,7 +390,7 @@ def test_confidence_resists_relocation():
              (5.0, 67), (6.0, 69), (7.0, 71)]
     notes = make_notes(specs)
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0,
-                            match_window=10.0, continuation_window=1.5,
+                            match_window=10.0, chain_window=1.5,
                             promote_base=1.5, promote_gain=1.0,
                             confidence_decay_tau=100.0, relocation_scale=1000.0)
     tracker.feed_notes([Event(60, 1.0)])

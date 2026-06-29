@@ -72,9 +72,10 @@ more):
 * one **candidate** -- a probationary alternative suggested by notes that don't
   continue the primary, with its own accumulating ``support``.
 
-A note that continues the primary (the gate note, the rest of its chord, or a
-small skip within ``continuation_window`` song-seconds) is accepted immediately
--- this is ordinary playing.
+A note that plays the current position (the gate note or the rest of its chord,
+within ``chord_window`` song-seconds) is accepted immediately -- this is ordinary
+playing. Any larger forward skip is treated as relocation evidence, never
+accepted on its own.
 A note that fits neither the primary nor near the play position seeds or extends
 the candidate. The candidate is promoted to primary only once its support
 outweighs the trusted primary:
@@ -91,8 +92,8 @@ Two further safeguards keep the primary properly favoured, especially when the
 music repeats (so a candidate elsewhere can match the player just as well):
 
 * **Distance discounting.** Each note corroborating the candidate is worth less
-  the farther the candidate sits beyond the continuation zone (``relocation_scale``).
-  A near relocation needs only a note or two; a far one needs a long, consistent
+  the farther the candidate sits beyond the current position (``relocation_scale``).
+  Even a near skip accrues evidence gradually; a far one needs a long, consistent
   run. So a couple of stray notes cannot fling the play head across the piece.
 * **Incumbency.** Matching always prefers the occurrence nearest the gate, and a
   note consistent with the primary is taken as primary progress (never seeds a
@@ -118,9 +119,9 @@ class FollowTracker:
                  match_window=2.0, correction_gain=0.3, tempo_smoothing=0.3,
                  tempo_clamp=(0.25, 4.0), glide_tau=0.7,
                  patience=1.0, patience_scale=1.0,
-                 continuation_window=1.5, confidence_cap=5.0,
-                 confidence_decay_tau=4.0, promote_base=1.5, promote_gain=1.0,
-                 relocation_scale=0.5):
+                 chord_window=0.05, chain_window=1.5, confidence_cap=5.0,
+                 confidence_decay_tau=4.0, promote_base=1.2, promote_gain=0.0,
+                 relocation_scale=2.0):
         """
         Parameters
         ----------
@@ -154,22 +155,32 @@ class FollowTracker:
         patience_scale : float
             Seconds; sets the wait timeout at the midpoint (``patience = 0.5``
             gives ``T_wait = patience_scale``).
-        continuation_window : float
-            Song-seconds ahead of the gate that still count as ordinary forward
-            progress: the gate note, the rest of its chord (all at the same start
-            time, hence measured in time not note count), or a small skip. Matches
-            beyond this are treated as relocation evidence, not accepted outright.
+        chord_window : float
+            Song-seconds ahead of the gate that count as playing the *current*
+            position (the gate note and the rest of its chord, with a little slack
+            for rolled chords). Only these are accepted with no evidence. Any
+            larger forward skip must accumulate evidence as a relocation -- this is
+            what stops a single mistake that happens to match a near-future note
+            from jumping the play head ahead.
+        chain_window : float
+            Song-seconds; how far apart consecutive notes of a candidate run may be
+            and still count as corroborating the same relocation.
         confidence_cap : float
             Maximum primary confidence (each consistent note adds 1).
         confidence_decay_tau : float
             Seconds; time constant for confidence and candidate-support decay.
         promote_base, promote_gain : float
             Promotion threshold ``promote_base + promote_gain * confidence``: the
-            candidate support needed to overturn the trusted primary.
+            candidate support needed to overturn the trusted primary. Since a
+            single note is worth at most 1.0, a ``promote_base`` above 1 guarantees
+            no lone note can ever relocate the head -- at least two consistent
+            notes are always required. ``promote_gain`` adds optional incumbency
+            (a confident primary resists harder); it defaults to 0 so that genuine
+            skips relocate promptly rather than fighting the patience timeout.
         relocation_scale : float
             Song-seconds; how quickly a candidate's per-note worth decays with
-            distance beyond the continuation window. Smaller = far guesses are
-            discounted harder (need more corroboration to relocate).
+            distance beyond the chord window. Smaller = far guesses are discounted
+            harder (need more corroboration to relocate).
         """
         self.notes = notes
         self._start_times = [n.start_time for n in notes]
@@ -181,7 +192,8 @@ class FollowTracker:
         self.tempo_clamp = tempo_clamp
         self.glide_tau = glide_tau
 
-        self.continuation_window = continuation_window
+        self.chord_window = chord_window
+        self.chain_window = chain_window
         self.confidence_cap = confidence_cap
         self.confidence_decay_tau = confidence_decay_tau
         self.promote_base = promote_base
@@ -337,10 +349,11 @@ class FollowTracker:
             return []  # nothing of this pitch nearby: a true wrong note, ignore
         note = self.notes[i]
 
-        # Ordinary forward progress: the gate note, the rest of its chord (all at
-        # the same start time), or a small skip ahead. Measured in song-time so
-        # that a chord of any size counts as one position, not several. Accept now.
-        if note.start_time - gate.start_time <= self.continuation_window:
+        # Playing the current position: the gate note or the rest of its chord
+        # (all at essentially the same start time). Accept with no evidence. Any
+        # larger forward skip falls through to the evidence path below, so a lone
+        # mistake that happens to match a near-future note cannot jump us ahead.
+        if note.start_time - gate.start_time <= self.chord_window:
             note.played = True
             self.confidence = min(self.confidence + 1.0, self.confidence_cap)
             # A correct primary note is evidence against the alternative.
@@ -355,7 +368,7 @@ class FollowTracker:
         # we think the player is, so a distant candidate needs far more
         # corroboration than a near one before it can overturn the primary.
         if (self._cand_pos is not None
-                and self._cand_pos - 1e-6 <= note.start_time <= self._cand_pos + self.continuation_window):
+                and self._cand_pos - 1e-6 <= note.start_time <= self._cand_pos + self.chain_window):
             # Extends the existing candidate (a consistent run, or its chord).
             self._cand_support += self._cand_weight
             self._cand_index = i
@@ -399,12 +412,12 @@ class FollowTracker:
     def _relocation_weight(self, target_pos, gate_start):
         """How much each note corroborating a relocation to ``target_pos`` is worth.
 
-        A jump within the ordinary continuation zone is worth a full note; beyond
-        it the weight decays exponentially with the extra distance, so a far guess
-        accrues evidence slowly and must be confirmed by many consistent notes
+        The weight decays exponentially with how far the guess sits beyond the
+        current position (the chord window), so even a near skip accrues evidence
+        gradually and a far guess must be confirmed by many consistent notes
         before it can overturn the trusted primary.
         """
-        excess = (target_pos - gate_start) - self.continuation_window
+        excess = (target_pos - gate_start) - self.chord_window
         return math.exp(-max(0.0, excess) / self.relocation_scale)
 
     def _decay_evidence(self, real_time):

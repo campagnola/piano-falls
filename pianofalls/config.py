@@ -30,12 +30,13 @@ default_config = {
     "follow_patience": 0.7,  # wait<->tempo tradeoff: 1=wait for every note, 0=hold tempo and skip
     "follow_patience_scale": 1.0,  # seconds; wait timeout at patience=0.5
     # Follow-mode evidence accumulation (resists relocating on a single wrong note)
-    "follow_continuation_window": 1.5,  # song-seconds ahead of the gate still counted as ordinary progress
+    "follow_chord_window": 0.05,  # song-seconds counted as the current note/chord (accepted with no evidence)
+    "follow_chain_window": 1.5,  # song-seconds; max spacing between consecutive notes of a candidate run
     "follow_confidence_cap": 5.0,  # max confidence in the current position
     "follow_confidence_decay_tau": 4.0,  # seconds; decay time constant for confidence/support
-    "follow_promote_base": 1.5,  # candidate support needed to relocate at zero confidence (~2 notes)
-    "follow_promote_gain": 1.0,  # extra support needed per unit of current confidence
-    "follow_relocation_scale": 0.5,  # song-seconds; how fast a candidate's per-note worth decays with distance
+    "follow_promote_base": 1.2,  # candidate support needed to relocate; >1 means a lone note never jumps
+    "follow_promote_gain": 0.0,  # optional incumbency: extra support per unit of confidence (0 = off)
+    "follow_relocation_scale": 2.0,  # song-seconds; how fast a candidate's per-note worth decays with distance
 }
 
 

@@ -1,17 +1,49 @@
 """
 Tests for the pianofalls.file_manager module.
 
-These tests verify file management operations and notifications.
+These tests verify file listing, file operations, and change notifications, both for
+changes made through FileManager and for changes made by other programs.
 """
-import pytest
-import time
+import shutil
 import threading
-from unittest.mock import patch
+import time
+
+import pytest
 
 from pianofalls.file_manager import FileManager
-from pianofalls.qt import QtCore, QtTest
+from pianofalls.paths import normalize_path
+from pianofalls.qt import QtTest
 
-# Note: Simplified event processing without QtTest dependency
+
+def names(paths):
+    return {p.name for p in paths}
+
+
+@pytest.fixture
+def fm(isolated_file_manager):
+    return isolated_file_manager[0]
+
+
+@pytest.fixture
+def signals(fm):
+    """List of directory paths reported by directory_changed, in order."""
+    received = []
+    fm.directory_changed.connect(received.append)
+    return received
+
+
+def write_slowly(path, chunks=8, interval=0.1):
+    """Simulate a download by writing a file in chunks from a background thread."""
+    def worker():
+        with open(path, 'wb') as f:
+            for _ in range(chunks):
+                time.sleep(interval)
+                f.write(b'fake midi chunk data' * 50)
+                f.flush()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return thread
 
 
 class TestFileManagerBasics:
@@ -35,30 +67,29 @@ class TestFileManagerBasics:
 class TestFileListingAndFiltering:
     """Test file listing and filtering functionality."""
 
-    def test_list_folder_contents_filters_correctly(self, sample_music_files, isolated_file_manager):
+    def test_list_folder_contents_filters_correctly(self, sample_music_files, fm):
         """Test that folder listing filters to only supported files."""
-        fm, _ = isolated_file_manager
         music_dir, _ = sample_music_files
 
         contents = fm.list_folder_contents(music_dir)
 
-        # Should include supported music files and directories
-        expected_files = {
+        # Should include supported music files and directories, but not
+        # unsupported files such as readme.txt and song6.mp3
+        assert names(contents) == {
             'song1.mid', 'song2.midi', 'song3.xml',
             'song4.mxl', 'song5.musicxml', 'classical'
         }
 
-        actual_files = {p.name for p in contents}
+    def test_extensions_are_case_insensitive(self, sample_music_files, fm):
+        music_dir, _ = sample_music_files
+        (music_dir / 'LOUD.MID').write_bytes(b'midi')
 
-        assert expected_files == actual_files
+        assert 'LOUD.MID' in names(fm.list_folder_contents(music_dir))
+        assert fm.is_supported_file('LOUD.MID')
+        assert not fm.is_supported_file('readme.txt')
 
-        # Should NOT include unsupported files
-        assert 'readme.txt' not in actual_files
-        assert 'song6.mp3' not in actual_files
-
-    def test_list_folder_contents_sorts_correctly(self, sample_music_files, isolated_file_manager):
+    def test_list_folder_contents_sorts_correctly(self, sample_music_files, fm):
         """Test that directories come before files, then alphabetically."""
-        fm, _ = isolated_file_manager
         music_dir, _ = sample_music_files
 
         contents = fm.list_folder_contents(music_dir)
@@ -68,12 +99,28 @@ class TestFileListingAndFiltering:
         assert contents[0].is_dir()
 
         # Remaining items should be files in alphabetical order
-        file_names = [p.name for p in contents[1:] if p.is_file()]
+        file_names = [p.name for p in contents[1:]]
         assert file_names == sorted(file_names)
 
-    def test_list_invalid(self, sample_music_files, isolated_file_manager):
+    def test_listed_paths_are_absolute(self, sample_music_files, fm, monkeypatch):
+        """Paths are reported the same way no matter how the directory was named."""
+        music_dir, _ = sample_music_files
+        monkeypatch.chdir(music_dir.parent)
+
+        contents = fm.list_folder_contents('music')
+
+        assert music_dir / 'song1.mid' in contents
+
+    def test_iter_music_files_is_recursive(self, sample_music_files, fm):
+        music_dir, _ = sample_music_files
+
+        assert set(fm.iter_music_files(music_dir)) == {
+            music_dir / name for name in
+            ('song1.mid', 'song2.midi', 'song3.xml', 'song4.mxl', 'song5.musicxml', 'classical/bach.mid')
+        }
+
+    def test_list_invalid(self, sample_music_files, fm):
         """Test listing invalid paths raises appropriate errors."""
-        fm, _ = isolated_file_manager
         _, created_files = sample_music_files
 
         # Test listing a nonexistent directory raises FileNotFoundError.
@@ -88,160 +135,224 @@ class TestFileListingAndFiltering:
 class TestFileOperations:
     """Test file operations like move, rename, delete."""
 
-    def test_move_file_success(self, sample_music_files, isolated_file_manager):
-        """Test successful file move operation."""
-        fm, _ = isolated_file_manager
+    def test_move_file_between_directories(self, sample_music_files, fm, signals, wait_until):
         music_dir, created_files = sample_music_files
-
-        # Create destination directory
         dest_dir = music_dir / 'moved'
         dest_dir.mkdir()
-
         old_path = created_files['song1.mid']
         new_path = dest_dir / 'moved_song1.mid'
 
-        # Capture signals
-        signal_received = []
-        fm.file_changed.connect(lambda path: signal_received.append(path))
-
-        # verify file is present in old directory list
-        assert old_path in fm.list_folder_contents(old_path.parent)
-
-        # Perform move
         fm.move_file(old_path, new_path)
 
-        # Wait for asynchronous signals
-        QtTest.QTest.qWait(100)
-
-        # assert file is now present in new directory_list
-        assert new_path in fm.list_folder_contents(new_path.parent)
-
-        # Verify file was moved
-        assert not old_path.exists()
-        assert new_path.exists()
+        assert wait_until(lambda: {str(music_dir), str(dest_dir)} <= set(signals))
         assert new_path.read_bytes() == b'fake midi content for song1'
+        assert not old_path.exists()
+        # Moved files are listed immediately, without waiting for stability
+        assert new_path in fm.list_folder_contents(dest_dir)
+        assert old_path not in fm.list_folder_contents(music_dir)
 
-        # Verify signals were emitted for both directories
-        assert len(signal_received) == 2
-        assert str(old_path.parent) in signal_received
-        assert str(new_path.parent) in signal_received
-
-    def test_move_file_destination_exists(self, sample_music_files, isolated_file_manager):
+    def test_move_file_destination_exists(self, sample_music_files, fm):
         """Test move operation fails when destination exists."""
-        fm, _ = isolated_file_manager
-        music_dir, created_files = sample_music_files
-
+        _, created_files = sample_music_files
         old_path = created_files['song1.mid']
         new_path = created_files['song2.midi']  # Already exists
 
         with pytest.raises(FileExistsError):
             fm.move_file(old_path, new_path)
+        assert old_path.read_bytes() == b'fake midi content for song1'
+        assert new_path.read_bytes() == b'fake midi content for song2'
 
-    def test_rename_file_success(self, sample_music_files, isolated_file_manager):
-        """Test successful file rename operation."""
-        fm, _ = isolated_file_manager
+    def test_rename_file(self, sample_music_files, fm, signals, wait_until):
         music_dir, created_files = sample_music_files
-
         old_path = created_files['song1.mid']
-        original_content = old_path.read_bytes()
 
-        # Capture signals
-        signal_received = []
-        fm.file_changed.connect(lambda path: signal_received.append(path))
-
-        # Perform rename
         fm.rename_file(old_path, 'renamed_song.mid')
 
-        new_path = music_dir / 'renamed_song.mid'
+        assert wait_until(lambda: str(music_dir) in signals)
+        contents = fm.list_folder_contents(music_dir)
+        assert music_dir / 'renamed_song.mid' in contents
+        assert old_path not in contents
 
-        # Wait for asynchronous signals
-        QtTest.QTest.qWait(100)
-
-        # Verify file was renamed
-        assert not old_path.exists()
-        assert new_path.exists()
-        assert new_path.read_bytes() == original_content
-
-        # Verify signal was emitted
-        assert signal_received == [str(music_dir)]
-
-    def test_delete_file_success(self, sample_music_files, isolated_file_manager):
-        """Test successful file deletion."""
-        fm, _ = isolated_file_manager
+    def test_delete_file(self, sample_music_files, fm, signals, wait_until):
         music_dir, created_files = sample_music_files
-
         target_path = created_files['song1.mid']
 
-        # Capture signals
-        signal_received = []
-        fm.file_changed.connect(lambda path: signal_received.append(path))
-
-        # Perform delete
         fm.delete_file(target_path)
 
-        # Wait for asynchronous signals
-        QtTest.QTest.qWait(100)
-
-        # Verify file was deleted
+        assert wait_until(lambda: str(music_dir) in signals)
         assert not target_path.exists()
+        assert target_path not in fm.list_folder_contents(music_dir)
 
-        # Verify signal was emitted
-        assert signal_received == [str(music_dir)]
+    def test_delete_directory_with_contents(self, sample_music_files, fm, signals, wait_until):
+        music_dir, _ = sample_music_files
+        subdir = music_dir / 'classical'
+        fm.list_folder_contents(subdir)
+
+        fm.delete_file(subdir)
+
+        assert wait_until(lambda: str(music_dir) in signals)
+        assert not subdir.exists()
+        assert subdir not in fm.list_folder_contents(music_dir)
+
+    def test_move_directory_lists_contents_at_new_location(self, sample_music_files, fm, signals, wait_until):
+        music_dir, _ = sample_music_files
+        dest_dir = music_dir / 'dest'
+        dest_dir.mkdir()
+        fm.list_folder_contents(music_dir / 'classical')
+
+        fm.move_file(music_dir / 'classical', dest_dir / 'classical')
+
+        assert wait_until(lambda: {str(music_dir), str(dest_dir)} <= set(signals))
+        assert fm.list_folder_contents(dest_dir / 'classical') == [dest_dir / 'classical' / 'bach.mid']
+
+    def test_renamed_directory_reports_changes(self, sample_music_files, fm, signals, wait_until):
+        """Changes inside a renamed directory are reported under its new name."""
+        music_dir, _ = sample_music_files
+        fm.list_folder_contents(music_dir / 'classical')
+        fm.rename_file(music_dir / 'classical', 'baroque')
+        assert wait_until(lambda: str(music_dir) in signals)
+        fm.list_folder_contents(music_dir / 'baroque')
+
+        (music_dir / 'baroque' / 'bach.mid').unlink()
+
+        assert wait_until(lambda: str(music_dir / 'baroque') in signals)
+        assert fm.list_folder_contents(music_dir / 'baroque') == []
+
+    def test_directory_recreated_at_moved_path_reports_changes(self, sample_music_files, fm, signals, wait_until):
+        """A new directory created where a moved directory used to be is watched afresh."""
+        music_dir, _ = sample_music_files
+        old_dir = music_dir / 'classical'
+        fm.list_folder_contents(old_dir)
+        fm.rename_file(old_dir, 'baroque')
+        old_dir.mkdir()
+        (old_dir / 'satie.mid').write_bytes(b'midi')
+        assert names(fm.list_folder_contents(old_dir)) == {'satie.mid'}
+
+        (old_dir / 'satie.mid').unlink()
+
+        assert wait_until(lambda: str(old_dir) in signals)
+        assert fm.list_folder_contents(old_dir) == []
 
 
-class TestSimulatedDownload:
-    """Test simulated file download using background threads and Qt event processing."""
+class TestExternalChanges:
+    """Test changes made by other programs, such as a browser downloading files."""
 
-    def test_background_download_with_stability_monitoring(self, isolated_file_manager):
-        """Test simulation of background file download with proper Qt event processing."""
-        fm, test_search_path = isolated_file_manager
+    def test_external_delete_is_reported(self, sample_music_files, fm, signals, wait_until):
+        music_dir, created_files = sample_music_files
+        fm.list_folder_contents(music_dir)
 
-        # Set up signal capture
-        signals_received = []
-        fm.file_changed.connect(lambda path: signals_received.append(path))
+        created_files['song1.mid'].unlink()
 
-        # Add watch on the directory
-        fm.add_watch_path(test_search_path)
+        assert wait_until(lambda: str(music_dir) in signals)
+        assert 'song1.mid' not in names(fm.list_folder_contents(music_dir))
 
-        download_path = test_search_path / 'downloading.mid'
-        chunk_data = b'fake midi chunk data' * 50  # Reasonable chunk size
-        total_chunks = 8
+    def test_external_new_directory_is_listed_immediately(self, sample_music_files, fm, signals, wait_until):
+        music_dir, _ = sample_music_files
+        fm.list_folder_contents(music_dir)
 
-        def download_worker():
-            """Simulate a file download."""
-            with open(download_path, 'wb') as f:
-                for _ in range(total_chunks):
-                    time.sleep(0.1)
-                    f.write(chunk_data)
-                    f.flush()
+        (music_dir / 'jazz').mkdir()
 
-        # Clear any initial signals
-        signals_received.clear()
+        assert wait_until(lambda: str(music_dir) in signals)
+        assert 'jazz' in names(fm.list_folder_contents(music_dir))
 
-        # Start background download
-        download_thread = threading.Thread(target=download_worker, daemon=True)
-        download_thread.start()
+    def test_external_delete_of_watched_subdirectory(self, sample_music_files, fm, signals, wait_until):
+        music_dir, _ = sample_music_files
+        fm.list_folder_contents(music_dir)
+        fm.list_folder_contents(music_dir / 'classical')
 
-        start_time = time.time()
-        while download_thread.is_alive() and (time.time() - start_time) < 2.0:
-            QtTest.QTest.qWait(200)
-        assert not download_thread.is_alive(), "Download thread did not finish in time"
+        shutil.rmtree(music_dir / 'classical')
 
-        assert len(signals_received) == 0, 'No file change signals should be emitted during download'
+        assert wait_until(lambda: str(music_dir) in signals)
+        assert 'classical' not in names(fm.list_folder_contents(music_dir))
 
-        # Verify file exists on disk but is hidden from listing during instability
-        assert download_path.exists(), 'Downloaded file should exist on disk'
-        folder_contents = fm.list_folder_contents(test_search_path)
-        file_names = {p.name for p in folder_contents}
-        assert 'downloading.mid' not in file_names, 'Downloaded file should be hidden from listing during instability'
+    def test_directory_recreated_after_external_move_reports_changes(self, sample_music_files, fm, signals,
+                                                                     wait_until):
+        """A directory created where another program moved a directory away from is watched afresh."""
+        music_dir, _ = sample_music_files
+        old_dir = music_dir / 'classical'
+        fm.list_folder_contents(music_dir)
+        fm.list_folder_contents(old_dir)
+        old_dir.rename(music_dir.parent / 'elsewhere')
+        assert wait_until(lambda: str(music_dir) in signals)
+        assert 'classical' not in names(fm.list_folder_contents(music_dir))
 
-        start_time = time.time()
-        while len(signals_received) == 0 and (time.time() - start_time) < 4.0:
-            QtTest.QTest.qWait(200)
+        old_dir.mkdir()
+        (old_dir / 'satie.mid').write_bytes(b'midi')
+        assert names(fm.list_folder_contents(old_dir)) == {'satie.mid'}
+        (old_dir / 'satie.mid').unlink()
 
-        assert signals_received == [str(test_search_path)], 'File change signal should be emitted after download completes'
+        assert wait_until(lambda: str(old_dir) in signals)
+        assert fm.list_folder_contents(old_dir) == []
 
-        # Verify file is now visible in listing after stability is achieved
-        folder_contents_after = fm.list_folder_contents(test_search_path)
-        file_names_after = {p.name for p in folder_contents_after}
-        assert 'downloading.mid' in file_names_after, 'Downloaded file should be visible in listing after stability'
+    def test_download_hidden_until_stable(self, fm, signals, wait_until, fast_stability):
+        test_search_path = fm.get_search_paths()[0]
+        fm.list_folder_contents(test_search_path)
+        download_path = normalize_path(test_search_path) / 'downloading.mid'
+
+        thread = write_slowly(download_path)
+        assert wait_until(lambda: not thread.is_alive())
+
+        assert signals == [], 'No change should be reported while the file is being written'
+        assert download_path not in fm.list_folder_contents(test_search_path)
+
+        assert wait_until(lambda: signals == [str(download_path.parent)])
+        assert download_path in fm.list_folder_contents(test_search_path)
+
+    def test_download_stays_hidden_during_other_changes(self, sample_music_files, fm, signals, wait_until,
+                                                        fast_stability):
+        """Unrelated changes in the same directory do not reveal a file still being written."""
+        music_dir, created_files = sample_music_files
+        fm.list_folder_contents(music_dir)
+        download_path = music_dir / 'downloading.mid'
+
+        thread = write_slowly(download_path, chunks=10)
+        assert wait_until(download_path.exists)
+        created_files['song1.mid'].unlink()
+        assert wait_until(lambda: str(music_dir) in signals)
+        (music_dir / 'jazz').mkdir()
+        assert wait_until(lambda: 'jazz' in names(fm.list_folder_contents(music_dir)))
+
+        assert thread.is_alive(), 'Download finished too early for this test to be meaningful'
+        assert download_path not in fm.list_folder_contents(music_dir)
+        assert wait_until(lambda: download_path in fm.list_folder_contents(music_dir))
+
+    def test_file_deleted_while_downloading_is_never_listed(self, sample_music_files, fm, fast_stability):
+        music_dir, _ = sample_music_files
+        fm.list_folder_contents(music_dir)
+        partial = music_dir / 'partial.mid'
+
+        partial.write_bytes(b'part')
+        QtTest.QTest.qWait(200)
+        partial.unlink()
+        QtTest.QTest.qWait(1000)  # longer than the stability duration
+
+        assert partial not in fm.list_folder_contents(music_dir)
+
+
+class TestFileAdded:
+    """file_added reports files that arrive from outside, once they are complete."""
+
+    @pytest.fixture
+    def added(self, fm):
+        received = []
+        fm.file_added.connect(received.append)
+        return received
+
+    def test_download_reported_once_complete(self, sample_music_files, fm, added, wait_until, fast_stability):
+        music_dir, _ = sample_music_files
+        fm.list_folder_contents(music_dir)
+
+        thread = write_slowly(music_dir / 'new.mid')
+        assert wait_until(lambda: not thread.is_alive())
+        assert added == []
+
+        assert wait_until(lambda: added == [str(music_dir / 'new.mid')])
+
+    def test_moved_file_not_reported(self, sample_music_files, fm, added, signals, wait_until, fast_stability):
+        music_dir, created_files = sample_music_files
+
+        fm.move_file(created_files['song1.mid'], music_dir / 'classical' / 'song1.mid')
+        assert wait_until(lambda: str(music_dir / 'classical') in signals)
+        QtTest.QTest.qWait(800)  # longer than the stability duration
+
+        assert added == []

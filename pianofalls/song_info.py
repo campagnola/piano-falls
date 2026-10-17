@@ -7,13 +7,11 @@ Each SongInfo instance represents metadata for one unique song content (SHA).
 import os
 import json
 import time
-import pathlib
 
-from pianofalls.song_repository import SongRepository
 from .midi import load_midi
 from .musicxml import load_musicxml
-from .qt import QtWidgets
 from .config import config
+from .paths import normalize_path
 
 
 # Default song configuration template
@@ -28,28 +26,20 @@ default_song_config = {
 }
 
 
-def _normalize_path(path):
-    """Return a fully expanded absolute pathlib.Path for the provided path-like value."""
-    if isinstance(path, pathlib.Path):
-        result = path
-    else:
-        result = pathlib.Path(str(path))
-    return pathlib.Path(os.path.abspath(os.path.expanduser(str(result))))
-
-
 class SongInfo:
     """
     Metadata manager for a single song identified by SHA hash.
 
     Manages:
     - Song settings (speed, zoom, transpose, track_modes, loops, rating)
-    - File path tracking for all files with this SHA
+    - File path tracking for all files recorded as this song
     - File verification and cleanup
-    - Duplicate detection and handling
     - Persistent storage in individual JSON files
 
-    Each SongInfo instance corresponds to one unique song content (SHA).
-    Multiple file paths can map to the same SongInfo if they have identical content.
+    Each SongInfo instance is identified by the SHA of the song's content when it
+    was first recorded. Multiple file paths can map to the same SongInfo if they had
+    identical content when recorded. A recorded file keeps its SongInfo even if its
+    content changes later (see SongRepository.get_song_info).
     """
 
     def __init__(self, sha):
@@ -109,15 +99,15 @@ class SongInfo:
 
     def verify_files(self):
         """
-        Verify all known files still exist and have the correct SHA.
+        Verify all known files still exist.
 
-        Removes files from known_files if they no longer exist or have different SHA.
-        Updates last_verified timestamp and saves if changes were made.
+        Removes files from known_files if they no longer exist.
+        Updates last_verified timestamp, and saves if changes were made.
         """
         files_to_remove = []
 
         for filepath in self.known_files:
-            path = _normalize_path(filepath)
+            path = normalize_path(filepath)
 
             # Check if file still exists
             if not path.exists() or not path.is_file():
@@ -128,108 +118,34 @@ class SongInfo:
         for filepath in files_to_remove:
             self.known_files.remove(filepath)
 
-        # Update timestamp and save if files changed or if we still have files
+        # Update timestamp if files changed or if we still have files. The timestamp
+        # only matters for staleness, which starts counting once the last file is
+        # gone, so it is only worth saving when files were removed.
         if len(files_to_remove) > 0 or len(self.known_files) > 0:
             self.last_verified = time.time()
+        if files_to_remove:
             self.save()
 
         if files_to_remove:
             print(f"Removed {len(files_to_remove)} invalid file(s) from {self.sha[:8]}...")
 
-    def check_duplicate(self, filepath):
+    def add_file(self, filepath):
         """
-        Check and handle duplicate files for this SHA.
+        Record a file path as holding this song.
 
-        Verifies existing files, detects duplicates, and prompts user for resolution
-        if duplicates are found.
+        Does nothing (and does not save) if the path is already recorded.
 
         Parameters
         ----------
         filepath : str or pathlib.Path
-            File path to check for duplicates
+            Path to record
         """
-        filepath = str(_normalize_path(filepath))
-
-        # First verify existing files
-        self.verify_files()
-
-        # Check if this file is already known
+        filepath = str(normalize_path(filepath))
         if filepath in self.known_files:
-            return  # File already tracked, nothing to do
-
-        # Check if we have other files with this SHA (duplicates)
-        if len(self.known_files) > 0:
-            self._handle_duplicate_dialog(filepath)
-        else:
-            # First file with this SHA, just add it
-            self.known_files.append(filepath)
-            self.last_verified = time.time()
-            self.save()
-
-    def _handle_duplicate_dialog(self, new_filepath):
-        """
-        Show dialog to handle duplicate files and execute user's choice.
-
-        Parameters
-        ----------
-        new_filepath : str
-            Path to the new duplicate file
-        """
-        # Build list of existing files for display
-        existing_files_text = '\n'.join(f'  • {f}' for f in self.known_files)
-
-        # Create message box for duplicate handling
-        msg = QtWidgets.QMessageBox()
-        msg.setWindowTitle('Duplicate File Detected')
-        msg.setText(f'Files with identical content already exist.\n\n'
-                   f'New file:\n  • {new_filepath}\n\n'
-                   f'Existing files ({len(self.known_files)}):\n{existing_files_text}')
-
-        if len(self.known_files) == 1:
-            delete_old_text = 'Delete Existing'
-        else:
-            delete_old_text = f'Delete All {len(self.known_files)} Existing'
-
-        msg.setInformativeText('What would you like to do?')
-
-        # Add custom buttons
-        keep_both_btn = msg.addButton('Keep All', QtWidgets.QMessageBox.ActionRole)
-        delete_new_btn = msg.addButton('Delete New', QtWidgets.QMessageBox.DestructiveRole)
-        delete_old_btn = msg.addButton(delete_old_text, QtWidgets.QMessageBox.DestructiveRole)
-        msg.setDefaultButton(keep_both_btn)
-
-        # Show dialog and get user choice
-        msg.exec()
-        clicked_btn = msg.clickedButton()
-
-        if clicked_btn == keep_both_btn:
-            # Keep both files
-            self.known_files.append(new_filepath)
-            self.last_verified = time.time()
-            self.save()
-
-        elif clicked_btn == delete_new_btn:
-            # Delete the new file
-            try:
-                os.remove(new_filepath)
-                print(f"Deleted duplicate file: {new_filepath}")
-            except OSError as e:
-                print(f"Error deleting duplicate file {new_filepath}: {e}")
-
-        elif clicked_btn == delete_old_btn:
-            # Delete old files and keep new one
-            files_to_delete = self.known_files.copy()
-            self.known_files = [new_filepath]
-
-            for old_file in files_to_delete:
-                try:
-                    os.remove(old_file)
-                    print(f"Deleted old file: {old_file}")
-                except OSError as e:
-                    print(f"Error deleting old file {old_file}: {e}")
-
-            self.last_verified = time.time()
-            self.save()
+            return
+        self.known_files.append(filepath)
+        self.last_verified = time.time()
+        self.save()
 
     def is_stale(self):
         """

@@ -2,6 +2,7 @@ import os
 import pathlib
 from .qt import QtCore, QtWidgets, QtGui, Signal, QAction, Qt
 from .file_manager import FileManager
+from .paths import normalize_path
 from .song_repository import SongRepository
 
 
@@ -24,13 +25,13 @@ class FileTree(QtWidgets.QTreeWidget):
 
         self.rename_action = QAction('Rename', self)
         self.delete_action = QAction('Delete', self)
-        self.move_to_action = QAction('Move to...', self)
         self.rename_action.triggered.connect(self.trigger_rename)
         self.delete_action.triggered.connect(self.trigger_delete)
 
+        # The tree only displays the file system: it lists and changes files through
+        # FileManager, and refreshes when FileManager reports a directory change.
         self.file_manager = FileManager.get_instance()
-        self.file_manager.file_changed.connect(self._on_file_changed)
-        self.file_watcher = self.file_manager.file_watcher
+        self.file_manager.directory_changed.connect(self._on_directory_changed)
         self.song_repository = SongRepository.get_instance()
 
     def on_item_double_clicked(self, item, column):
@@ -100,12 +101,19 @@ class FileTree(QtWidgets.QTreeWidget):
         widget.move(cursor_pos.x() + 10, cursor_pos.y() + 10)
         widget.show()
 
-    def _on_file_changed(self, path):
-        """Handle file changes from FileManager."""
-        # Convert to Path and find corresponding tree item for update
-        changed_path = pathlib.Path(path)
-        # TODO: Implement tree refresh logic based on changed path
-        pass
+    def _on_directory_changed(self, path):
+        """Reload the tree item for a directory whose contents FileManager reports changed."""
+        item = self._find_item(pathlib.Path(path))
+        # Unexpanded directories load their contents lazily on expand
+        if item is not None and item.children_loaded:
+            item.reload_children()
+
+    def _find_item(self, path):
+        """Return the FileTreeItem displaying path, or None if it is not in the tree."""
+        for item in self._iter_items():
+            if item.path == path:
+                return item
+        return None
 
     def set_roots(self, roots):
         self.clear()
@@ -113,10 +121,12 @@ class FileTree(QtWidgets.QTreeWidget):
             self.add_root(root)
 
     def add_root(self, root):
-        path = pathlib.Path(os.path.abspath(os.path.expanduser(root)))
+        path = normalize_path(root)
         if not path.exists():
             return
-        item = FileTreeItem(path, self.file_watcher)
+        item = FileTreeItem(path)
+        # Search paths come from config and are not renamed from the tree
+        item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
         self.addTopLevelItem(item)
         item.setExpanded(True)
         self.resizeColumnToContents(0)
@@ -133,8 +143,10 @@ class FileTree(QtWidgets.QTreeWidget):
                     item.setText(0, item.path.name)
                 return
 
-            new_path = item.path.with_name(new_name)
-            if new_path.exists():
+            # On success the tree is refreshed by FileManager's directory_changed signal
+            try:
+                self.file_manager.rename_file(item.path, new_name)
+            except FileExistsError:
                 QtWidgets.QMessageBox.warning(
                     self,
                     'Rename Failed',
@@ -142,19 +154,11 @@ class FileTree(QtWidgets.QTreeWidget):
                 )
                 with QtCore.QSignalBlocker(self):
                     item.setText(0, item.path.name)
-                return
-
-            old_path = item.path
-            try:
-                self.file_manager.rename_file(old_path, new_name)
-                # Update item path after successful rename
-                item.path = new_path
-                item.setText(0, new_name)
-            except (OSError, FileExistsError) as exc:
+            except OSError as exc:
                 QtWidgets.QMessageBox.critical(
                     self,
                     'Rename Failed',
-                    f"Could not rename '{old_path.name}' to '{new_name}'.\n{exc}"
+                    f"Could not rename '{item.path.name}' to '{new_name}'.\n{exc}"
                 )
                 with QtCore.QSignalBlocker(self):
                     item.setText(0, item.path.name)
@@ -164,8 +168,7 @@ class FileTree(QtWidgets.QTreeWidget):
         if not isinstance(item, FileTreeItem):
             return
 
-        # Get all selected items
-        selected_items = [item for item in self.selectedItems() if isinstance(item, FileTreeItem)]
+        selected_items = self._editable_selection()
         if not selected_items:
             return
 
@@ -175,33 +178,38 @@ class FileTree(QtWidgets.QTreeWidget):
         if len(selected_items) == 1:
             menu.addAction(self.rename_action)
 
-        # only show move/delete if all selected items are FileTreeItem
-        if all(isinstance(i, FileTreeItem) for i in selected_items):
-            menu.addAction(self.delete_action)
+        menu.addAction(self.delete_action)
 
-            # Add "Move to..." submenu with folder hierarchy
-            move_menu = self._build_move_to_menu(selected_items)
-            if move_menu is not None:
-                menu.addMenu(move_menu)
+        # Add "Move to..." submenu with folder hierarchy
+        move_menu = self._build_move_to_menu(selected_items)
+        if move_menu is not None:
+            menu.addMenu(move_menu)
 
         menu.exec(event.globalPos())
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Delete:
-            # Check if any selected items are FileTreeItem
-            if any(isinstance(item, FileTreeItem) for item in self.selectedItems()):
+            if self._editable_selection():
                 self.trigger_delete()
                 return
         elif event.key() == Qt.Key_F2:
-            # Check if any selected items are FileTreeItem
-            if any(isinstance(item, FileTreeItem) for item in self.selectedItems()):
+            if self._editable_selection():
                 self.trigger_rename()
                 return
         super().keyPressEvent(event)
 
+    def _editable_selection(self):
+        """Return the selected items whose files may be renamed, moved or deleted.
+
+        Top-level items are the configured search paths, which are not changed
+        from the tree.
+        """
+        return [item for item in self.selectedItems()
+                if isinstance(item, FileTreeItem) and item.parent() is not None]
+
     def trigger_rename(self):
         # Only allow rename for single selection
-        selected = [item for item in self.selectedItems() if isinstance(item, FileTreeItem)]
+        selected = self._editable_selection()
         if len(selected) != 1:
             return
         item = selected[0]
@@ -209,7 +217,7 @@ class FileTree(QtWidgets.QTreeWidget):
         self.editItem(item, 0)
 
     def trigger_delete(self):
-        items = [item for item in self.selectedItems() if isinstance(item, FileTreeItem)]
+        items = self._editable_selection()
         if not items:
             return
 
@@ -218,6 +226,8 @@ class FileTree(QtWidgets.QTreeWidget):
             message = f"Delete '{items[0].path.name}'?"
         else:
             message = f"Delete {len(items)} items?"
+        if any(item.path.is_dir() for item in items):
+            message += "\nFolders are deleted with everything inside them."
 
         response = QtWidgets.QMessageBox.question(
             self,
@@ -229,56 +239,17 @@ class FileTree(QtWidgets.QTreeWidget):
         if response != QtWidgets.QMessageBox.Yes:
             return
 
-        # Track parent directories for immediate update
-        parent_dirs = set()
-
-        # Delete all selected items using FileManager
+        # Delete all selected items using FileManager; the tree is refreshed by
+        # FileManager's directory_changed signal
         for item in items:
             try:
                 self.file_manager.delete_file(item.path)
-                self._remove_item(item)
             except OSError as exc:
                 QtWidgets.QMessageBox.critical(
                     self,
                     'Delete Failed',
                     f"Could not delete '{item.path}'.\n{exc}"
                 )
-
-    def _remove_item(self, item):
-        # Remove item and all its descendants from the dictionary
-        if isinstance(item, FileTreeItem):
-            self._unregister_item_recursive(item)
-        parent = item.parent()
-        if parent is None:
-            index = self.indexOfTopLevelItem(item)
-            self.takeTopLevelItem(index)
-        else:
-            parent.removeChild(item)
-
-    def _unregister_item_recursive(self, item):
-        """Remove item and all its children from the class dictionary."""
-        if isinstance(item, FileTreeItem):
-            FileTreeItem._all_items.pop(item.path, None)
-            for index in range(item.childCount()):
-                child = item.child(index)
-                self._unregister_item_recursive(child)
-
-
-    def _is_supported_file(self, path):
-        """Return True when the file suffix is one we manage metadata for."""
-        return path.suffix.lower() in {'.mid', '.midi', '.mxl', '.xml', '.musicxml'}
-
-    def _on_directory_stable(self, dir_path):
-        """Handle filesystem changes after files have stabilized (3 seconds of no size changes)."""
-        print(f"Directory stable: {dir_path}")
-        changed_path = pathlib.Path(dir_path)
-
-        # Find the tree item corresponding to this directory
-        for item in self._iter_items():
-            if item.path == changed_path:
-                # Reload just this item's children
-                item.reload_children()
-                break
 
     def _build_move_to_menu(self, source_items):
         """Build a hierarchical menu showing all valid destination folders."""
@@ -347,35 +318,17 @@ class FileTree(QtWidgets.QTreeWidget):
         if confirmation != QtWidgets.QMessageBox.Yes:
             return
 
-        # Track directories for immediate update
-        source_parent_dirs = set()
-
-        # Move all items
+        # Move all items; the tree is refreshed by FileManager's directory_changed signal
         for item in source_items:
             source_path = item.path
-            source_was_directory = source_path.is_dir()
-            final_destination = destination_path / source_path.name
-
-            # Track source parent directory
-            source_parent_dirs.add(source_path.parent)
-
             try:
-                shutil.move(str(source_path), str(final_destination))
+                self.file_manager.move_file(source_path, destination_path / source_path.name)
             except OSError as exc:
                 QtWidgets.QMessageBox.critical(
                     self,
                     'Move Failed',
                     f"Could not move '{source_path}' to '{destination_path}'.\n{exc}"
                 )
-                continue
-
-            # Update metadata
-            self._update_paths_after_move(item, source_path, final_destination, source_was_directory)
-
-        # Force immediate update for affected directories
-        for source_parent in source_parent_dirs:
-            self.stability_monitor.force_immediate_update(source_parent)
-        self.stability_monitor.force_immediate_update(destination_path)
 
     def _iter_items(self):
         root = self.invisibleRootItem()
@@ -388,27 +341,15 @@ class FileTree(QtWidgets.QTreeWidget):
                 if isinstance(child, FileTreeItem):
                     yield child
 
-    def _is_descendant(self, potential_parent, potential_child):
-        """Check if potential_child is a descendant of potential_parent."""
-        if not isinstance(potential_parent, FileTreeItem):
-            return False
-        current = potential_child
-        while isinstance(current, FileTreeItem):
-            if current is potential_parent:
-                return True
-            current = current.parent()
-        return False
-
     def search(self, search_text):
         """
         Filter the tree to show only items matching the search query.
 
         Accepts comma-separated tokens (see search_bar.parse_search_query for syntax).
-        Uses os.walk() to find candidate files, then applies metadata filters using
-        the config's stored song settings.
+        Walks the search roots for candidate files, then applies metadata filters
+        using the metadata recorded for each file's path.
         """
         from .search_bar import parse_search_query
-        from .config import config
 
         search_text = search_text.strip()
 
@@ -427,60 +368,44 @@ class FileTree(QtWidgets.QTreeWidget):
                 item.setHidden(False)
             return
 
-        # Build filename -> song settings dict for fast metadata lookup
-        filename_settings = {}
-        if has_rating or has_tags:
-            from .song_repository import SongRepository
-            song_repo = SongRepository.get_instance()
-            for sha, song_info in song_repo.load_all_songs().items():
-                settings = {
-                    'rating': song_info.get_setting('rating'),
-                    'tags': song_info.get_setting('tags'),
-                }
-                for fn in song_info.known_files:
-                    filename_settings[fn] = settings
-
-        # Find all matching files using os.walk()
+        # Find all matching files
         matching_paths = set()
         for i in range(self.topLevelItemCount()):
             root_item = self.topLevelItem(i)
             if isinstance(root_item, FileTreeItem) and root_item.path.is_dir():
-                for dirpath, dirnames, filenames in os.walk(root_item.path):
-                    for filename in filenames:
-                        if not filename.lower().endswith(('.mid', '.midi', '.mxl', '.xml', '.musicxml')):
-                            continue
+                for file_path in self.file_manager.iter_music_files(root_item.path):
+                    filename = file_path.name
 
-                        # Text filter: all terms must appear in filename
-                        if has_text and any(term not in filename.lower() for term in filters['text']):
-                            continue
+                    # Text filter: all terms must appear in filename
+                    if has_text and any(term not in filename.lower() for term in filters['text']):
+                        continue
 
-                        file_path = pathlib.Path(dirpath) / filename
+                    # Metadata filters use recorded song metadata (no SHA computation needed)
+                    if has_rating or has_tags:
+                        song_info = self.song_repository.recorded_song(file_path)
+                        settings = song_info.get_settings() if song_info is not None else {}
 
-                        # Metadata filters via config (no SHA computation needed)
-                        if has_rating or has_tags:
-                            settings = filename_settings.get(str(file_path), {})
+                        if has_rating:
+                            rating = settings.get('rating', 0)
+                            if filters['rating_min'] is not None and rating < filters['rating_min']:
+                                continue
+                            if filters['rating_max'] is not None and rating > filters['rating_max']:
+                                continue
 
-                            if has_rating:
-                                rating = settings.get('rating', 0)
-                                if filters['rating_min'] is not None and rating < filters['rating_min']:
-                                    continue
-                                if filters['rating_max'] is not None and rating > filters['rating_max']:
-                                    continue
+                        if has_tags:
+                            song_tags = settings.get('tags', [])
+                            full_lower = {t.lower() for t in song_tags}
+                            leaf_lower = {t.rsplit('/', 1)[-1].lower() for t in song_tags}
+                            all_tag_vals = full_lower | leaf_lower
+                            if not all(req in all_tag_vals for req in filters['tags']):
+                                continue
 
-                            if has_tags:
-                                song_tags = settings.get('tags', [])
-                                full_lower = {t.lower() for t in song_tags}
-                                leaf_lower = {t.rsplit('/', 1)[-1].lower() for t in song_tags}
-                                all_tag_vals = full_lower | leaf_lower
-                                if not all(req in all_tag_vals for req in filters['tags']):
-                                    continue
-
-                        matching_paths.add(file_path)
-                        # Add all parent directories so the tree stays navigable
-                        parent = file_path.parent
-                        while parent != root_item.path.parent:
-                            matching_paths.add(parent)
-                            parent = parent.parent
+                    matching_paths.add(file_path)
+                    # Add all parent directories so the tree stays navigable
+                    parent = file_path.parent
+                    while parent != root_item.path.parent:
+                        matching_paths.add(parent)
+                        parent = parent.parent
 
         # Lazy-load and show/hide items
         self._filter_tree(matching_paths)
@@ -516,29 +441,22 @@ class FileTree(QtWidgets.QTreeWidget):
                     item.setHidden(True)
 
 class FileTreeItem(QtWidgets.QTreeWidgetItem):
-    # Class-level dictionary mapping path -> FileTreeItem
-    _all_items = {}
+    """Tree item displaying one file or directory, as listed by FileManager."""
 
-    def __init__(self, path, file_watcher):
+    def __init__(self, path):
         super().__init__()
         self.path = path
-        self.file_watcher = file_watcher
         self.setText(0, path.parts[-1])
         flags = self.flags() | QtCore.Qt.ItemFlag.ItemIsEditable
         if self.path.is_dir():
             self._loading_item = QtWidgets.QTreeWidgetItem(['loading..'])
             self.addChild(self._loading_item)
-            # Watch this directory for changes
-            self.file_watcher.addPath(str(self.path))
         else:
             # Update rating and tags display for files
             self._update_rating_display()
             self._update_tags_display()
         self.setFlags(flags)
         self.children_loaded = False
-
-        # Register this item in the class-level dictionary
-        FileTreeItem._all_items[self.path] = self
 
     def __lt__(self, other):
         if isinstance(other, FileTreeItem):
@@ -566,20 +484,18 @@ class FileTreeItem(QtWidgets.QTreeWidgetItem):
                 existing[child.path] = child
 
         seen_paths = set()
-        for child_path in sorted(self.path.iterdir()):
-            if child_path.is_dir() or child_path.suffix in ['.mid', '.midi', '.mxl', '.xml', '.musicxml']:
-                seen_paths.add(child_path)
-                item = existing.get(child_path)
-                if item is None:
-                    item = FileTreeItem(child_path, self.file_watcher)
-                    self.addChild(item)
-                else:
-                    item.path = child_path
-                    item.setText(0, child_path.name)
-                    # Update rating and tags when reloading
-                    if child_path.is_file():
-                        item._update_rating_display()
-                        item._update_tags_display()
+        for child_path in FileManager.get_instance().list_folder_contents(self.path):
+            seen_paths.add(child_path)
+            item = existing.get(child_path)
+            if item is None:
+                item = FileTreeItem(child_path)
+                self.addChild(item)
+            else:
+                item.setText(0, child_path.name)
+                # Update rating and tags when reloading
+                if child_path.is_file():
+                    item._update_rating_display()
+                    item._update_tags_display()
 
         for index in reversed(range(self.childCount())):
             child = self.child(index)
@@ -591,24 +507,6 @@ class FileTreeItem(QtWidgets.QTreeWidgetItem):
     def reload_children(self):
         self.children_loaded = False
         self.load_children()
-
-    def update_paths(self, old_path, new_path):
-        # Update the dictionary: remove old path and add new path
-        FileTreeItem._all_items.pop(old_path, None)
-        self.path = new_path
-        FileTreeItem._all_items[new_path] = self
-
-        self.setText(0, new_path.name)
-        if new_path.is_dir():
-            for index in range(self.childCount()):
-                child = self.child(index)
-                if isinstance(child, FileTreeItem):
-                    try:
-                        relative = child.path.relative_to(old_path)
-                    except ValueError:
-                        relative = pathlib.Path(child.path.name)
-                    child_new_path = new_path / relative
-                    child.update_paths(child.path, child_new_path)
 
     def _update_rating_display(self):
         """Update the rating column display based on song rating in config."""

@@ -3,11 +3,11 @@ Tests for the pianofalls.song_repository module.
 
 These tests verify song metadata management and SHA-based caching.
 """
+import os
 import pytest
 import json
 import hashlib
 import time
-from unittest.mock import patch
 
 from pianofalls import config
 from pianofalls.song_repository import SongRepository
@@ -129,7 +129,7 @@ class TestSongRepositoryBasics:
         _, created_files = sample_music_files
         song_path = created_files['song1.mid']
 
-        config.config.data['stale_threshold_days'] = 1 / 86400
+        config.config['stale_threshold_days'] = 1 / 86400
 
         song_info = sr.get_song_info(song_path)
         sha = song_info.sha
@@ -249,85 +249,100 @@ class TestSongInfoRetrieval:
 
         assert song_info1 is song_info2
 
-    @patch('pianofalls.song_info.SongInfo.check_duplicate')
-    def test_get_song_info_calls_duplicate_check(self, mock_check_duplicate, isolated_song_repository, sample_song_files):
-        """Test that get_song_info calls duplicate checking."""
+    def test_recorded_path_keeps_its_song_after_edit(self, isolated_song_repository, sample_song_files):
+        """A recorded file that is edited keeps its metadata (e.g. a score in progress)."""
         sr, _ = isolated_song_repository
-        music_dir, created_files, file_shas = sample_song_files
-
+        _, created_files, _ = sample_song_files
         filepath = created_files['song1.mid']
+        sr.get_song_info(filepath).update_settings(rating=7)
 
-        sr.get_song_info(filepath)
+        filepath.write_bytes(b'edited content')
+        SongRepository._instance = None  # restart
 
-        # Should have called check_duplicate with the filepath
-        mock_check_duplicate.assert_called_once_with(str(filepath.resolve()))
+        assert SongRepository.get_instance().get_song_info(filepath).get_setting('rating') == 7
 
-    def test_sha_computation_cached(self, isolated_song_repository, sample_song_files):
-        """Test that SHA computation is cached via LRU cache."""
+    def test_overwritten_unrecorded_file_is_matched_by_new_content(self, isolated_song_repository, sample_song_files):
         sr, _ = isolated_song_repository
-        music_dir, created_files, file_shas = sample_song_files
+        _, created_files, file_shas = sample_song_files
+        filepath = created_files['song2.mid']
+        filepath.write_bytes(b'fake midi content song1')
 
-        filepath = str(created_files['song1.mid'])
+        assert sr.get_song_info(filepath).sha == file_shas['song1.mid']
 
-        # Compute SHA twice
-        sha1 = sr._compute_sha(filepath)
-        sha2 = sr._compute_sha(filepath)
-
-        assert sha1 == sha2
-        assert sha1 == file_shas['song1.mid']
-
-        # Verify cache info (should have 1 hit after second call)
-        cache_info = sr._compute_sha.cache_info()
-        assert cache_info.hits >= 1
+    def test_unreadable_recorded_file_is_still_looked_up(self, isolated_song_repository, sample_song_files):
+        """Recorded files are looked up by path, without reading them."""
+        sr, _ = isolated_song_repository
+        _, created_files, _ = sample_song_files
+        filepath = created_files['song1.mid']
+        song_info = sr.get_song_info(filepath)
+        filepath.chmod(0)
+        try:
+            SongRepository._instance = None  # restart
+            assert SongRepository.get_instance().get_song_info(filepath).sha == song_info.sha
+        finally:
+            filepath.chmod(0o644)
 
 
 class TestDuplicateDetection:
     """Test duplicate file detection scenarios."""
 
-    @patch('pianofalls.song_info.SongInfo.check_duplicate')
-    def test_duplicate_files_same_sha(self, mock_check_duplicate, isolated_song_repository, sample_song_files):
-        """Test that files with same content get same SHA and SongInfo."""
+    def test_duplicate_is_matched_but_not_recorded(self, isolated_song_repository, sample_song_files):
+        """Looking up a duplicate returns its song's metadata without recording it."""
         sr, _ = isolated_song_repository
-        music_dir, created_files, file_shas = sample_song_files
+        _, created_files, _ = sample_song_files
+        original = created_files['song1.mid']
+        duplicate = created_files['duplicate.mid']
+        song_info = sr.get_song_info(original)
 
-        # song1.mid and duplicate.mid have same content
-        filepath1 = created_files['song1.mid']
-        filepath_dup = created_files['duplicate.mid']
+        assert sr.get_song_info(duplicate) is song_info
+        assert sr.recorded_song(duplicate) is None
+        assert sr.find_duplicates(duplicate) == [str(original)]
 
-        # Mock the check_duplicate method to avoid GUI dialog
-        mock_check_duplicate.side_effect = lambda fp: None
+    def test_overwritten_duplicate_is_no_longer_a_duplicate(self, isolated_song_repository, sample_song_files):
+        """An unrecorded file is matched by its current content, even after it changes."""
+        sr, _ = isolated_song_repository
+        _, created_files, _ = sample_song_files
+        sr.get_song_info(created_files['song1.mid'])
+        duplicate = created_files['duplicate.mid']
+        assert sr.find_duplicates(duplicate) != []
 
-        # Get SongInfo for both
-        song_info1 = sr.get_song_info(filepath1)
-        song_info_dup = sr.get_song_info(filepath_dup)
+        duplicate.write_bytes(b'different content now')
+        stat = duplicate.stat()
+        os.utime(duplicate, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
 
-        # Should be same instance since same SHA
-        assert song_info1 is song_info_dup
+        assert sr.find_duplicates(duplicate) == []
 
-        # Both files should have been processed
-        assert mock_check_duplicate.call_count == 2
+    def test_moved_file_is_recorded_not_duplicate(self, isolated_song_repository, sample_song_files):
+        sr, _ = isolated_song_repository
+        music_dir, created_files, _ = sample_song_files
+        original = created_files['song1.mid']
+        sr.get_song_info(original).update_settings(rating=5)
+        moved = music_dir / 'moved.mid'
+        original.rename(moved)
 
-    @patch('pianofalls.song_info.SongInfo.check_duplicate')
-    def test_different_files_different_sha(self, mock_check_duplicate, isolated_song_repository, sample_song_files):
+        assert sr.find_duplicates(moved) == []
+        assert sr.get_song_info(moved).get_setting('rating') == 5
+        assert sr.recorded_song(moved) is not None
+
+    def test_different_files_different_sha(self, isolated_song_repository, sample_song_files):
         """Test that files with different content get different SHAs."""
         sr, _ = isolated_song_repository
-        music_dir, created_files, file_shas = sample_song_files
+        _, created_files, _ = sample_song_files
 
-        filepath1 = created_files['song1.mid']
-        filepath2 = created_files['song2.mid']
+        song_info1 = sr.get_song_info(created_files['song1.mid'])
+        song_info2 = sr.get_song_info(created_files['song2.mid'])
 
-        # Mock check_duplicate to just add files without GUI dialog
-        def mock_check_dup_func(filepath):
-            pass  # Do nothing, just avoid the dialog
-
-        mock_check_duplicate.side_effect = mock_check_dup_func
-
-        song_info1 = sr.get_song_info(filepath1)
-        song_info2 = sr.get_song_info(filepath2)
-
-        # Should be different instances
         assert song_info1 is not song_info2
         assert song_info1.sha != song_info2.sha
+
+    def test_unrecorded_files(self, isolated_song_repository, sample_song_files):
+        sr, _ = isolated_song_repository
+        _, created_files, _ = sample_song_files
+        sr.get_song_info(created_files['song1.mid'])
+
+        assert sr.unrecorded_files(created_files.values()) == [
+            created_files[name] for name in ('song2.mid', 'duplicate.mid', 'song3.xml')
+        ]
 
 
 class TestStaleMetadataCleanup:
@@ -411,32 +426,23 @@ class TestErrorHandling:
 class TestIntegrationScenarios:
     """Test complex integration scenarios."""
 
-    @patch('pianofalls.song_info.SongInfo.check_duplicate')
-    def test_full_workflow_new_song(self, mock_check_duplicate, isolated_song_repository, sample_song_files):
+    def test_full_workflow_new_song(self, isolated_song_repository, sample_song_files):
         """Test complete workflow for a new song."""
         sr, _ = isolated_song_repository
-        music_dir, created_files, file_shas = sample_song_files
-
+        _, created_files, file_shas = sample_song_files
         filepath = created_files['song1.mid']
-        expected_sha = file_shas['song1.mid']
 
-        # Mock check_duplicate to avoid GUI dialog
-        mock_check_duplicate.side_effect = lambda fp: None
-
-        # 1. Get song info (should create new)
+        # 1. Get song info (should create new) and change a setting
         song_info = sr.get_song_info(filepath)
+        assert song_info.sha == file_shas['song1.mid']
+        song_info.update_settings(speed=80.0)
 
-        # 2. Verify it's cached
-        assert sr._song_cache[expected_sha] is song_info
-
-        # 3. Verify metadata file was created
-        metadata_file = song_info._get_json_path()
-        assert metadata_file.exists()
-
-        # 4. Reload all songs and verify persistence
+        # 2. Reloading all songs keeps the instance already in use
         sr.load_all_songs()
-        assert expected_sha in sr._song_cache
+        assert sr.get_song_info(filepath) is song_info
 
-        # 5. Get same song again, should return cached instance
-        song_info2 = sr.get_song_info(filepath)
-        assert song_info is song_info2
+        # 3. Metadata persists across a restart
+        SongRepository._instance = None
+        reloaded = SongRepository.get_instance().get_song_info(filepath)
+        assert reloaded.get_setting('speed') == 80.0
+        assert reloaded.known_files == [str(filepath)]

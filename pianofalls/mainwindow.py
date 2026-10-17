@@ -12,6 +12,7 @@ from .song_info import SongInfo
 from .song_repository import SongRepository
 from .config import config
 from .display_model import DisplayModel
+from .duplicates import DuplicateChecker, DuplicateDialog
 
 
 class MainWindow(QtWidgets.QWidget):
@@ -52,7 +53,7 @@ class MainWindow(QtWidgets.QWidget):
 
         # Add file tree
         self.file_tree = FileTree()
-        self.file_tree.set_roots(config['search_paths'])
+        self.file_tree.set_roots(self.file_tree.file_manager.get_search_paths())
         file_tree_layout.addWidget(self.file_tree)
 
         file_tree_container.setLayout(file_tree_layout)
@@ -99,6 +100,15 @@ class MainWindow(QtWidgets.QWidget):
         self.overview.resizeEvent()
 
         self.ctrl_panel.load_config()
+
+        # Ask about duplicate songs when downloads arrive, and once the window is up,
+        # about duplicates that appeared while the app was closed
+        self.duplicate_checker = DuplicateChecker()
+        self.duplicate_checker.duplicates_found.connect(self._on_duplicates_found)
+        QtCore.QTimer.singleShot(0, self.duplicate_checker.check_library)
+
+    def _on_duplicates_found(self, groups):
+        DuplicateDialog(groups, self.duplicate_checker, parent=self).exec()
 
     def _on_search_changed(self, text):
         """Handle search text changes."""

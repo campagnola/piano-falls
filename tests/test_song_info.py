@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch, MagicMock
 
 from pianofalls import config
 from pianofalls import song_info as song_info_module
-from pianofalls.song_info import SongInfo, default_song_config, _normalize_path
+from pianofalls.song_info import SongInfo, default_song_config
 
 
 @pytest.fixture
@@ -39,20 +39,6 @@ def sample_song_content():
         'song2.mid': b'fake midi content song2',
         'song3.xml': b'<musicxml>fake musicxml content</musicxml>'
     }
-
-
-@pytest.fixture
-def test_duplicate_dialog_config():
-    """Add test configuration for duplicate dialog handling."""
-    original_config = config.config._data.copy()
-
-    # Add test configuration for duplicate handling
-    config.config['test_duplicate_dialog_choice'] = 'keep_all'  # Default choice
-
-    yield
-
-    # Restore original config
-    config.config._data = original_config
 
 
 class TestSongInfoBasics:
@@ -111,19 +97,6 @@ class TestSongInfoBasics:
         assert song_info.get_setting('zoom') == 1.5
         assert song_info.get_setting('transpose') == 2
         assert song_info.get_setting('rating') == 7
-
-    def test_normalize_path_function(self):
-        """Test path normalization function."""
-        # Test string path
-        result = _normalize_path('~/test/file.mid')
-        assert isinstance(result, pathlib.Path)
-        assert result.is_absolute()
-
-        # Test pathlib.Path
-        path_obj = pathlib.Path('~/test/file.mid')
-        result = _normalize_path(path_obj)
-        assert isinstance(result, pathlib.Path)
-        assert result.is_absolute()
 
 
 class TestSettingsManagement:
@@ -299,7 +272,7 @@ class TestStaleDetection:
         song_path.write_bytes(b'fake midi content for song1')
 
         song_info = SongInfo('test123')
-        song_info.check_duplicate(song_path)
+        song_info.add_file(song_path)
 
         assert not song_info.is_stale()
 
@@ -313,160 +286,37 @@ class TestStaleDetection:
         assert song_info.is_stale()
 
 
-class TestDuplicateDetection:
-    """Test duplicate file detection and handling."""
+class TestFileRecording:
+    """Test recording file paths for a song."""
 
-    def test_check_duplicate_first_file(self, isolated_song_info_env, tmp_path):
-        """Test that first file with SHA is simply added."""
+    def test_add_file_records_normalized_path(self, isolated_song_info_env, tmp_path, monkeypatch):
         song_info = SongInfo('test123')
-
         test_file = tmp_path / 'test_song.mid'
         test_file.write_bytes(b'content')
+        monkeypatch.chdir(tmp_path)
 
-        song_info.check_duplicate(str(test_file))
+        song_info.add_file('test_song.mid')
 
-        assert str(test_file) in song_info.known_files
+        assert song_info.known_files == [str(test_file)]
         assert song_info.last_verified is not None
 
-    def test_check_duplicate_same_file_twice(self, isolated_song_info_env, tmp_path):
-        """Test that checking same file twice doesn't duplicate it."""
+    def test_add_file_twice_records_once(self, isolated_song_info_env, tmp_path):
         song_info = SongInfo('test123')
-
         test_file = tmp_path / 'test_song.mid'
         test_file.write_bytes(b'content')
 
-        # Add file twice
-        song_info.check_duplicate(str(test_file))
-        initial_count = len(song_info.known_files)
+        song_info.add_file(test_file)
+        song_info.add_file(str(test_file))
 
-        song_info.check_duplicate(str(test_file))
-        final_count = len(song_info.known_files)
+        assert song_info.known_files == [str(test_file)]
 
-        assert initial_count == final_count
-        assert song_info.known_files.count(str(test_file)) == 1
+    def test_added_file_is_persisted(self, isolated_song_info_env, tmp_path):
+        test_file = tmp_path / 'test_song.mid'
+        test_file.write_bytes(b'content')
 
-    @patch('pianofalls.song_info.QtWidgets.QMessageBox')
-    def test_duplicate_dialog_keep_all(self, mock_msgbox, isolated_song_info_env, tmp_path):
-        """Test duplicate handling when user chooses 'Keep All'."""
-        song_info = SongInfo('test123')
+        SongInfo('test123').add_file(test_file)
 
-        # Add first file
-        file1 = tmp_path / 'song1.mid'
-        file1.write_bytes(b'content')
-        song_info.known_files = [str(file1)]
-
-        # Mock dialog to return "Keep All" choice
-        mock_msg_instance = Mock()
-        mock_msgbox.return_value = mock_msg_instance
-
-        keep_all_button = Mock()
-        mock_msg_instance.addButton.return_value = keep_all_button
-        mock_msg_instance.clickedButton.return_value = keep_all_button
-
-        # Add duplicate file
-        file2 = tmp_path / 'song2.mid'
-        file2.write_bytes(b'content')
-
-        song_info.check_duplicate(str(file2))
-
-        # Both files should be kept
-        assert str(file1) in song_info.known_files
-        assert str(file2) in song_info.known_files
-        assert len(song_info.known_files) == 2
-
-    @patch('pianofalls.song_info.QtWidgets.QMessageBox')
-    def test_duplicate_dialog_delete_new(self, mock_msgbox, isolated_song_info_env, tmp_path):
-        """Test duplicate handling when user chooses 'Delete New'."""
-        song_info = SongInfo('test123')
-
-        # Add first file
-        file1 = tmp_path / 'song1.mid'
-        file1.write_bytes(b'content')
-        song_info.known_files = [str(file1)]
-
-        # Mock dialog to return "Delete New" choice
-        mock_msg_instance = Mock()
-        mock_msgbox.return_value = mock_msg_instance
-
-        keep_all_button = Mock()
-        delete_new_button = Mock()
-        mock_msg_instance.addButton.side_effect = [keep_all_button, delete_new_button, Mock()]
-        mock_msg_instance.clickedButton.return_value = delete_new_button
-
-        # Add duplicate file
-        file2 = tmp_path / 'song2.mid'
-        file2.write_bytes(b'content')
-
-        song_info.check_duplicate(str(file2))
-
-        # Only first file should remain, second should be deleted
-        assert str(file1) in song_info.known_files
-        assert str(file2) not in song_info.known_files
-        assert len(song_info.known_files) == 1
-        assert not file2.exists()  # File should be deleted
-
-    @patch('pianofalls.song_info.QtWidgets.QMessageBox')
-    def test_duplicate_dialog_delete_old(self, mock_msgbox, isolated_song_info_env, tmp_path):
-        """Test duplicate handling when user chooses 'Delete Old'."""
-        song_info = SongInfo('test123')
-
-        # Add first file
-        file1 = tmp_path / 'song1.mid'
-        file1.write_bytes(b'content')
-        song_info.known_files = [str(file1)]
-
-        # Mock dialog to return "Delete Old" choice
-        mock_msg_instance = Mock()
-        mock_msgbox.return_value = mock_msg_instance
-
-        keep_all_button = Mock()
-        delete_new_button = Mock()
-        delete_old_button = Mock()
-        mock_msg_instance.addButton.side_effect = [keep_all_button, delete_new_button, delete_old_button]
-        mock_msg_instance.clickedButton.return_value = delete_old_button
-
-        # Add duplicate file
-        file2 = tmp_path / 'song2.mid'
-        file2.write_bytes(b'content')
-
-        song_info.check_duplicate(str(file2))
-
-        # Only new file should remain, old should be deleted
-        assert str(file1) not in song_info.known_files
-        assert str(file2) in song_info.known_files
-        assert len(song_info.known_files) == 1
-        assert not file1.exists()  # Old file should be deleted
-
-    def test_duplicate_dialog_multiple_existing_files(self, isolated_song_info_env, tmp_path):
-        """Test duplicate dialog text with multiple existing files."""
-        with patch('pianofalls.song_info.QtWidgets.QMessageBox') as mock_msgbox:
-            song_info = SongInfo('test123')
-
-            # Add multiple existing files
-            file1 = tmp_path / 'song1.mid'
-            file2 = tmp_path / 'song2.mid'
-            file1.write_bytes(b'content')
-            file2.write_bytes(b'content')
-            song_info.known_files = [str(file1), str(file2)]
-
-            # Mock dialog
-            mock_msg_instance = Mock()
-            mock_msgbox.return_value = mock_msg_instance
-
-            keep_all_button = Mock()
-            mock_msg_instance.addButton.return_value = keep_all_button
-            mock_msg_instance.clickedButton.return_value = keep_all_button
-
-            # Add duplicate file
-            file3 = tmp_path / 'song3.mid'
-            file3.write_bytes(b'content')
-
-            song_info.check_duplicate(str(file3))
-
-            # Verify button text mentions multiple files
-            call_args = mock_msg_instance.addButton.call_args_list
-            delete_old_button_text = call_args[2][0][0]
-            assert 'Delete All 2 Existing' in delete_old_button_text
+        assert SongInfo('test123').known_files == [str(test_file)]
 
 
 class TestSongLoading:

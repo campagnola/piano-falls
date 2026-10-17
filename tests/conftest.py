@@ -4,6 +4,7 @@ Pytest configuration file.
 This file contains session-wide fixtures and configuration for the test suite.
 """
 import pathlib
+import time
 import pytest
 from pianofalls import config
 from pianofalls.file_manager import FileManager
@@ -106,3 +107,27 @@ def isolated_config():
     yield
 
     config.config._data = original_config
+
+
+@pytest.fixture
+def wait_until(qapp):
+    """Return a function that processes Qt events until a condition holds or a timeout expires."""
+    from pianofalls.qt import QtTest
+
+    def wait(condition, timeout=3.0):
+        deadline = time.time() + timeout
+        while not condition():
+            if time.time() > deadline:
+                return False
+            QtTest.QTest.qWait(20)
+        return True
+
+    return wait
+
+
+@pytest.fixture
+def fast_stability(monkeypatch):
+    """Shorten how long a new file's size must be unchanged before it is listed."""
+    from pianofalls.file_manager import FileStabilityMonitor
+    monkeypatch.setattr(FileStabilityMonitor, 'stability_duration', 0.5)
+    monkeypatch.setattr(FileStabilityMonitor, 'check_interval', 0.05)

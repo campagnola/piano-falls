@@ -3,8 +3,10 @@ import pathlib
 import time
 import threading
 import queue
+import shutil
 from .qt import QtCore
 from .config import config
+from .paths import normalize_path
 
 
 class FileStabilityMonitor(QtCore.QObject):
@@ -65,7 +67,7 @@ class FileStabilityMonitor(QtCore.QObject):
 
 class FileManager(QtCore.QObject):
     """
-    Centralized file manager providing file operations and change notifications.
+    Centralized owner of the music file system: watching, listing, and changing files.
 
     Manages:
     - File system watching with integrated stability monitoring
@@ -75,11 +77,27 @@ class FileManager(QtCore.QObject):
     - Change notifications via Qt signals
     - Coordination with background file stability monitoring
 
+    Other components never watch or modify the file system themselves. They list
+    directories with list_folder_contents(), change files with move_file(),
+    rename_file() and delete_file(), and refresh when directory_changed is emitted.
+    Every change, whether made through this class or by another program, is
+    reported the same way: by the file system watcher, as a directory_changed signal.
+
+    All paths are normalized with paths.normalize_path(), so the paths emitted by
+    the signals compare equal to the paths returned by list_folder_contents().
+
     Implements singleton pattern to ensure consistent state across the application.
     """
 
-    # Signal emitted when directories are added/removed, files are removed, or files become ready
-    file_changed = QtCore.Signal(str)  # path that changed
+    # Emitted with the path of a directory whose listing has changed. Removals,
+    # moves made with move_file(), and new subdirectories are reported immediately;
+    # new files are reported once their size has been stable (see FileStabilityMonitor).
+    directory_changed = QtCore.Signal(str)
+
+    # Emitted with the path of a file that appeared in a watched directory (by
+    # download, copy, etc.) once its size has been stable. Not emitted for files
+    # moved with move_file().
+    file_added = QtCore.Signal(str)
 
     # Supported music file extensions
     supported_extensions = {'.mid', '.midi', '.mxl', '.xml', '.musicxml'}
@@ -100,22 +118,19 @@ class FileManager(QtCore.QObject):
 
         super().__init__()
 
-        # File system watching
-        self.file_watcher = QtCore.QFileSystemWatcher()
-        self.file_watcher.directoryChanged.connect(self._on_directory_changed)
+        # File system watching. A directory is watched once it has been listed.
+        self._watcher = QtCore.QFileSystemWatcher()
+        self._watcher.directoryChanged.connect(self._on_directory_changed)
 
-        # File stability monitoring
-        self.hidden_files = set()  # Files not yet stable/ready for listing
-        self.recently_moved_files = set()  # Files recently moved, bypass stability checks
-        self.directory_files = {}  # Track all files per directory: {dir_path: set_of_files}
-        self.stability_monitor = FileStabilityMonitor()
+        # Last scanned entries of each watched directory, including files that are
+        # hidden while they stabilize: {dir_path: set_of_paths}
+        self._directory_entries = {}
+        self._hidden_files = set()  # Files not yet stable/ready for listing
+        self._recently_moved = set()  # Paths created by move_file, bypass stability checks
+        self._stability_monitor = FileStabilityMonitor()
 
         # Connect to stability monitor signals
-        self.stability_monitor.file_ready.connect(self._on_file_ready)
-
-        # Auto-watch all search paths
-        for search_path in self.get_search_paths():
-            self._ensure_watching(search_path)
+        self._stability_monitor.file_ready.connect(self._on_file_ready)
 
         # Set this instance as the singleton
         FileManager._instance = self
@@ -131,25 +146,21 @@ class FileManager(QtCore.QObject):
         """
         return config['search_paths']
 
-    def _ensure_watching(self, path):
+    def is_supported_file(self, path):
         """
-        Ensure a directory is being watched by QFileSystemWatcher.
-
-        Safely adds the directory to the watcher if it exists and isn't already watched.
+        Check if a file has a supported music file extension (case-insensitive).
 
         Parameters
         ----------
         path : str or pathlib.Path
-            Directory path to watch
-        """
-        path = pathlib.Path(os.path.expanduser(str(path)))
-        path_str = str(path)
-        if path_str not in self.file_watcher.directories():
-            assert path.exists() and path.is_dir(), f"Cannot watch non-existent directory: {path}"
-            self.file_watcher.addPath(path_str)
+            File path to check
 
-            # Initialize directory state with current files
-            self.directory_files[path] = set(self.list_folder_contents(path))
+        Returns
+        -------
+        bool
+            True if file extension is supported
+        """
+        return pathlib.Path(path).suffix.lower() in self.supported_extensions
 
     def list_folder_contents(self, path):
         """
@@ -157,6 +168,9 @@ class FileManager(QtCore.QObject):
 
         Filters to only include supported music file types and directories.
         Excludes new files that are still being written.
+
+        Listing a directory also starts watching it, so that later changes to its
+        contents are reported by directory_changed.
 
         Parameters
         ----------
@@ -166,50 +180,46 @@ class FileManager(QtCore.QObject):
         Returns
         -------
         list of pathlib.Path
-            List of files and directories, with files filtered to supported types
+            List of files and directories, with files filtered to supported types,
+            directories first and then alphabetically (case-insensitive)
         """
-        path = pathlib.Path(os.path.expanduser(path))
+        path = normalize_path(path)
         if not path.exists():
             raise FileNotFoundError(f"Directory does not exist: {path}")
         if not path.is_dir():
             raise NotADirectoryError(f"Path is not a directory: {path}")
 
-        # Auto-watch this directory for changes
-        self._ensure_watching(path)
-
-        contents = []
-        try:
-            for item in path.iterdir():
-                if item.is_dir():
-                    # Include all directories
-                    contents.append(item)
-                elif item.is_file() and self._is_supported_file(item):
-                    # Include only supported music files that are not hidden
-                    if item not in self.hidden_files:
-                        contents.append(item)
-        except (OSError, PermissionError):
-            # Directory not accessible
-            pass
-
+        self._watch(path)
+        contents = [p for p in self._directory_entries[path] if p not in self._hidden_files]
         return sorted(contents, key=lambda p: (not p.is_dir(), p.name.lower()))
 
-    def emit_change_signal(self, path):
+    def iter_music_files(self, root):
         """
-        Emit file change signal for the given path.
+        Yield every supported music file beneath a directory, recursively.
 
-        This method provides a central point for file change notifications
-        that can be used by other components to trigger UI updates.
+        Unlike list_folder_contents(), this does not watch directories or hide
+        files that are still being written.
 
         Parameters
         ----------
-        path : str or pathlib.Path
-            Path that changed
+        root : str or pathlib.Path
+            Directory to search
+
+        Yields
+        ------
+        pathlib.Path
         """
-        self.file_changed.emit(str(path))
+        for dirpath, dirnames, filenames in os.walk(normalize_path(root)):
+            for filename in filenames:
+                if self.is_supported_file(filename):
+                    yield pathlib.Path(dirpath) / filename
 
     def move_file(self, old_path, new_path):
         """
-        Move a file with immediate notifications.
+        Move a file or directory.
+
+        The moved item is listed in its new directory immediately, without waiting
+        for stability monitoring.
 
         Parameters
         ----------
@@ -225,30 +235,31 @@ class FileManager(QtCore.QObject):
         FileExistsError
             If destination already exists
         """
-        old_path = pathlib.Path(old_path)
-        new_path = pathlib.Path(new_path)
+        old_path = normalize_path(old_path)
+        new_path = normalize_path(new_path)
 
         if new_path.exists():
             raise FileExistsError(f"Destination already exists: {new_path}")
         if not new_path.parent.exists():
             raise FileNotFoundError(f"Destination directory does not exist: {new_path.parent}")
 
-        # Auto-watch source and dest directory
-        self._ensure_watching(old_path.parent)
-        self._ensure_watching(new_path.parent)
+        # Watch source and destination so the move is reported for both
+        self._watch(old_path.parent)
+        self._watch(new_path.parent)
 
         # Track this as a moved file for immediate processing
-        self.recently_moved_files.add(new_path)
+        self._recently_moved.add(new_path)
+        try:
+            shutil.move(str(old_path), str(new_path))
+        except OSError:
+            self._recently_moved.discard(new_path)
+            raise
 
-        # Perform the move
-        old_path.rename(new_path)
-
+        self._unwatch(old_path)
 
     def rename_file(self, old_path, new_name):
         """
-        Rename a file with immediate notifications.
-
-        Convenience method for renaming a file within the same directory.
+        Rename a file or directory within the same directory.
 
         Parameters
         ----------
@@ -264,13 +275,13 @@ class FileManager(QtCore.QObject):
         FileExistsError
             If destination already exists
         """
-        old_path = pathlib.Path(old_path)
+        old_path = normalize_path(old_path)
         new_path = old_path.with_name(new_name)
         self.move_file(old_path, new_path)
 
     def delete_file(self, path):
         """
-        Delete a file or directory with immediate notifications.
+        Delete a file, or a directory and everything in it.
 
         Parameters
         ----------
@@ -282,67 +293,48 @@ class FileManager(QtCore.QObject):
         OSError
             If the delete operation fails
         """
-        path = pathlib.Path(path)
-        parent_dir = path.parent
+        path = normalize_path(path)
 
-        # Auto-watch the parent directory
-        self._ensure_watching(parent_dir)
+        # Watch the parent so the removal is reported
+        self._watch(path.parent)
+        self._unwatch(path)
 
-        # Remove from tracking sets if present
-        self.hidden_files.discard(path)
-        self.recently_moved_files.discard(path)
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
 
-        # Perform the delete
-        path.unlink()
+    def _watch(self, dir_path):
+        """Start watching a normalized directory path and record its current entries."""
+        if dir_path not in self._directory_entries:
+            self._watcher.addPath(str(dir_path))
+            self._directory_entries[dir_path] = self._scan(dir_path)
 
-    def add_watch_path(self, path):
-        """
-        Add a directory to the file watcher.
+    def _unwatch(self, path):
+        """Stop watching a normalized path and every watched directory beneath it."""
+        for watched in [d for d in self._directory_entries if d == path or path in d.parents]:
+            self._watcher.removePath(str(watched))
+            del self._directory_entries[watched]
 
-        Parameters
-        ----------
-        path : str or pathlib.Path
-            Directory path to watch
-        """
-        path_str = str(pathlib.Path(path).resolve())
-        if path_str not in self.file_watcher.directories():
-            self.file_watcher.addPath(path_str)
-
-    def remove_watch_path(self, path):
-        """
-        Remove a directory from the file watcher.
-
-        Parameters
-        ----------
-        path : str or pathlib.Path
-            Directory path to stop watching
-        """
-        path_str = str(pathlib.Path(path).resolve())
-        if path_str in self.file_watcher.directories():
-            self.file_watcher.removePath(path_str)
-
-    def _is_supported_file(self, path):
-        """
-        Check if a file has a supported music file extension.
-
-        Parameters
-        ----------
-        path : pathlib.Path
-            File path to check
-
-        Returns
-        -------
-        bool
-            True if file extension is supported
-        """
-        return path.suffix.lower() in self.supported_extensions
+    def _scan(self, dir_path):
+        """Return the set of subdirectories and supported files in a directory."""
+        entries = set()
+        try:
+            for item in dir_path.iterdir():
+                if item.is_dir() or (item.is_file() and self.is_supported_file(item)):
+                    entries.add(item)
+        except (OSError, PermissionError):
+            # Directory not accessible
+            pass
+        return entries
 
     def _on_directory_changed(self, dir_path):
         """
         Handle directory change notifications from QFileSystemWatcher.
 
-        Scans the directory for new files and starts monitoring them.
-        Emits immediate signals for file removals.
+        Compares the directory against its last scan. Removed entries, entries
+        created by move_file, and new subdirectories are reported immediately; new
+        files are hidden and handed to stability monitoring.
 
         Parameters
         ----------
@@ -350,49 +342,42 @@ class FileManager(QtCore.QObject):
             Directory path that changed
         """
         dir_path = pathlib.Path(dir_path)
-        current_files = set(self.list_folder_contents(dir_path))
-
-        # Get previously known files for this directory
-        previous_files = self.directory_files[dir_path]
-
-        # Update tracking with current state
-        self.directory_files[dir_path] = current_files
-
-        # Find new files and removed files
-        new_files = current_files - previous_files
-        removed_files = previous_files - current_files
+        previous_entries = self._directory_entries[dir_path]
+        current_entries = self._scan(dir_path)
+        self._directory_entries[dir_path] = current_entries
 
         # Track whether we should emit a signal for this directory change
         should_emit_signal = False
 
-        # Handle removed files
-        if removed_files:
-            # Clean up tracking for removed files
-            for removed_file in removed_files:
-                self.hidden_files.discard(removed_file)
-                self.recently_moved_files.discard(removed_file)
+        # Handle removed entries. QFileSystemWatcher stops watching a directory that
+        # is deleted or moved away, so stop tracking it too; otherwise a directory
+        # later created at the same path would never be watched.
+        for removed in previous_entries - current_entries:
+            self._hidden_files.discard(removed)
+            self._recently_moved.discard(removed)
+            self._unwatch(removed)
             should_emit_signal = True
 
-        # Handle new files
-        for new_file in new_files:
-            if new_file in self.recently_moved_files:
-                # This is a recently moved file, make it immediately available
-                self.recently_moved_files.discard(new_file)
+        # Handle new entries
+        for new in current_entries - previous_entries:
+            if new in self._recently_moved or new.is_dir():
+                # Moved items and new directories are available immediately
+                self._recently_moved.discard(new)
                 should_emit_signal = True
             else:
                 # This is a genuinely new file that needs stability monitoring
-                self.hidden_files.add(new_file)
-                self.stability_monitor.monitor_file(new_file)
+                self._hidden_files.add(new)
+                self._stability_monitor.monitor_file(new)
 
         if should_emit_signal:
-            self.file_changed.emit(str(dir_path))
+            self.directory_changed.emit(str(dir_path))
 
     def _on_file_ready(self, file_path):
         """
         Handle file_ready signals from FileStabilityMonitor.
 
         Called when a file has become stable and ready for use.
-        Unhides the file and emits a change signal.
+        Unhides the file and emits file_added and a change signal for its directory.
 
         Parameters
         ----------
@@ -402,86 +387,8 @@ class FileManager(QtCore.QObject):
         file_path = pathlib.Path(file_path)
 
         # Unhide the file
-        self.hidden_files.discard(file_path)
+        self._hidden_files.discard(file_path)
 
-        # Emit change signal for the directory
-        self.file_changed.emit(str(file_path.parent))
-
-    def force_immediate_update(self, dir_path):
-        """
-        Force an immediate update for a directory, bypassing stability monitoring.
-
-        This should be called for user-initiated changes or in tests where we want
-        immediate visual feedback rather than waiting for stability.
-
-        This method is safe to call from the Qt main thread.
-
-        Parameters
-        ----------
-        dir_path : str or pathlib.Path
-            Path to directory that should be updated immediately
-        """
-        # Emit signal immediately without waiting for stability
-        self.file_changed.emit(str(dir_path))
-
-
-
-class FileState:
-    """
-    Tracks size and stability state for a single file.
-
-    Attributes
-    ----------
-    path : pathlib.Path
-        File being monitored
-    current_size : int
-        Current file size in bytes
-    stable_since : float
-        Timestamp (time.time()) when stability period started
-    """
-
-    def __init__(self, path, initial_size):
-        """
-        Initialize file state tracking.
-
-        Parameters
-        ----------
-        path : pathlib.Path
-            File to track
-        initial_size : int
-            Initial file size in bytes
-        """
-        self.path = pathlib.Path(path)
-        self.current_size = initial_size
-        self.stable_since = time.time()
-
-    def update_size(self, new_size):
-        """
-        Update file size and reset stability timer if changed.
-
-        Parameters
-        ----------
-        new_size : int
-            New file size in bytes
-        """
-        if new_size != self.current_size:
-            # Size changed, reset stability timer
-            self.current_size = new_size
-            self.stable_since = time.time()
-        # If size unchanged, stable_since remains the same
-
-    def is_stable(self, duration):
-        """
-        Check if file has been stable for at least the specified duration.
-
-        Parameters
-        ----------
-        duration : float
-            Required stability duration in seconds
-
-        Returns
-        -------
-        bool
-            True if file size has been unchanged for at least duration seconds
-        """
-        return time.time() - self.stable_since >= duration
+        # Emit change signals for the file and its directory
+        self.file_added.emit(str(file_path))
+        self.directory_changed.emit(str(file_path.parent))

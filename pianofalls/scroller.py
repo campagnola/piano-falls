@@ -4,10 +4,17 @@ from .qt import QtCore
 import atexit
 from .config import config
 from .follow_tracker import FollowTracker
+from .score_followers import HMMTracker, AlignTracker
+from .warp_follower import WarpTracker
+from .accompanion_follower import ACCompanionTracker
+from .arhsmm_follower import ARHSMMTracker
+from .recording import Recorder
 
 
 class TimeScroller(QtCore.QObject):
     current_time_changed = QtCore.Signal(float)
+    recording_changed = QtCore.Signal(bool)  # saving the recording to disk started (True) or stopped (False)
+    recording_saved = QtCore.Signal(str)  # path the recording was saved to
 
     def __init__(self, display_model):
         super().__init__()
@@ -22,8 +29,12 @@ class TimeScroller(QtCore.QObject):
         self.scrolling = False
         self.scroll_mode = None
         self.play_line_seconds = 0.0  # play-line offset; used by follow mode as the late-note buffer
+        self.zoom = 1.0  # display zoom; converts the play-line offset to song seconds
         self.follow_patience = config['follow_patience']  # follow-mode wait/tempo tradeoff
+        self.recorder = None  # Recorder for the current song, kept in memory (see recording.py)
+        self.saving_recording = False  # whether the recording is to be written to disk
 
+        self.scroll_mode_name = None
         self.set_scroll_mode('wait')
 
         self.active_loops = []
@@ -35,20 +46,24 @@ class TimeScroller(QtCore.QObject):
 
     def set_scrolling(self, scrolling):
         self.scrolling = scrolling
+        self._record('scrolling', on=scrolling)
 
     def toggle_scrolling(self):
         self.set_scrolling(not self.scrolling)
 
     def set_song(self, song_info):
         """Set the song from a SongInfo instance."""
+        self.stop_recording()  # a recording covers a single song
         self.song = song_info.get_song()
         self.song_info = song_info
         self.set_time(-2)  # Reset time before setting song on scroll mode
         self.scroll_mode.set_song(self.song)
         self.set_scrolling(True)
+        self._start_recorder()
 
     def set_scroll_speed(self, speed):
         self.scroll_speed = speed
+        self._record('speed', speed=speed)
 
     def set_scroll_mode(self, mode):
         # Preserve current settings before creating new scroll mode
@@ -59,26 +74,37 @@ class TimeScroller(QtCore.QObject):
             old_midi_output = self.scroll_mode.midi_output
 
         # Create new scroll mode
-        self.scroll_mode = {
-            'tempo': TempoScrollMode,
-            'wait': WaitScrollMode,
-            'follow': FollowScrollMode,
-        }[mode](self)
+        self.scroll_mode = SCROLL_MODES[mode](self)
+        self.scroll_mode_name = mode
+        self._record('mode', name=mode)
 
         # Restore settings to new scroll mode
         if old_volume is not None:
             self.scroll_mode.autoplay_volume = old_volume
         if old_midi_output is not None:
             self.scroll_mode.midi_output = old_midi_output
-        self.scroll_mode.set_play_line(self.play_line_seconds)
+        self.scroll_mode.set_play_line(self.play_line_song_seconds())
         self.scroll_mode.set_patience(self.follow_patience)
 
     def set_track_modes(self, track_modes):
         """Set the track modes for the current scroll mode"""
         if hasattr(self.scroll_mode, 'set_track_modes'):
             self.scroll_mode.set_track_modes(track_modes)
+        if self.recorder is not None:
+            self._record('player_notes', indices=self._player_note_indices())
+
+    def reload_mode_parameters(self):
+        """Re-read the scroll mode's tunable parameters from config."""
+        self.scroll_mode.reload_parameters()
+        self._record('params', params=follow_mode_settings())
 
     def set_time(self, time):
+        """Jump the play head to ``time`` at the user's request."""
+        self._record('seek', time=time)
+        self._jump_to_time(time)
+
+    def _jump_to_time(self, time):
+        """Move the display and the scroll mode to ``time`` (user seeks and loop wraps)."""
         self.current_time = time
         self.target_time = time
         self.scroll_mode.set_time(time)
@@ -93,6 +119,7 @@ class TimeScroller(QtCore.QObject):
     def set_loops(self, loops):
         """Set the active loop regions from a list of loop dicts."""
         self.active_loops = [l for l in loops if l.get('active')]
+        self._record('loops', loops=self.active_loops)
 
     def _check_loop_crossing(self, prev_time, new_time):
         """Return the loop start time if new_time crosses an active loop end, else None."""
@@ -121,15 +148,99 @@ class TimeScroller(QtCore.QObject):
         late note may linger before the head stops waiting for it.
         """
         self.play_line_seconds = seconds
-        self.scroll_mode.set_play_line(seconds)
+        self.scroll_mode.set_play_line(self.play_line_song_seconds())
+        self._record('play_line', seconds=seconds)
+
+    def set_zoom(self, zoom):
+        """Set the display zoom, which scales the play-line offset in song time."""
+        self.zoom = zoom
+        self.scroll_mode.set_play_line(self.play_line_song_seconds())
+        self._record('zoom', zoom=zoom)
+
+    def play_line_song_seconds(self):
+        """Song-seconds between the play line and the bottom of the screen.
+
+        ``play_line_seconds`` is the offset at 100% zoom (a fixed screen
+        distance), so it covers less song time when zoomed in.
+        """
+        return self.play_line_seconds / self.zoom
 
     def set_follow_patience(self, patience):
         """Set the follow-mode wait/tempo tradeoff (0=tempo, 1=wait)."""
         self.follow_patience = patience
         self.scroll_mode.set_patience(patience)
+        self._record('patience', patience=patience)
 
     def on_midi_message(self, midi_input, msg):
         self.scroll_mode.on_midi_message(msg)
+        if self.recorder is not None and msg.type in ('note_on', 'note_off'):
+            if msg.type == 'note_on' and msg.velocity > 0:
+                self._record('note_on', msg.perf_counter, note=msg.note, velocity=msg.velocity)
+            else:
+                self._record('note_off', msg.perf_counter, note=msg.note)
+
+    def set_recording(self, recording):
+        """Start (True) or stop (False) saving the current song's recording to disk."""
+        if recording:
+            self.start_recording()
+        else:
+            self.stop_recording()
+
+    def start_recording(self):
+        """Save the current song's recording (everything since the song was loaded).
+
+        The recording keeps being saved until stop_recording(), which writes the
+        events added in the meantime. Does nothing (and reports not saving) if no
+        song is loaded.
+        """
+        if self.recorder is None:
+            self.recording_changed.emit(False)
+            return
+        self.saving_recording = True
+        self.recording_saved.emit(str(self._save_recording()))
+        self.recording_changed.emit(True)
+
+    def stop_recording(self):
+        """Stop saving the recording to disk, after a final save of the events so far."""
+        if not self.saving_recording:
+            return
+        path = self._save_recording()
+        self.saving_recording = False
+        self.recording_changed.emit(False)
+        self.recording_saved.emit(str(path))
+
+    def _start_recorder(self):
+        """Begin recording key presses and scroller activity in memory for the current song."""
+        settings = {
+            'scroll_mode': self.scroll_mode_name,
+            'speed': self.scroll_speed,
+            'play_line': self.play_line_seconds,
+            'zoom': self.zoom,
+            'patience': self.follow_patience,
+            'start_time': self.target_time,
+            'scrolling': self.scrolling,
+            'loops': self.active_loops,
+            'params': follow_mode_settings(),
+        }
+        recorder = Recorder(self.song_info.filename, self.song.notes, settings)
+        recorder.add('player_notes', indices=self._player_note_indices())
+        self.recorder = recorder
+
+    def _save_recording(self):
+        """Write the current recording under the config directory; return its path."""
+        path = self.recorder.save(config.config_dir / 'recordings')
+        print(f'Saved recording to {path}')
+        return path
+
+    def _record(self, type, perf_counter=None, **fields):
+        """Add an event to the recording, if one is in progress."""
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.add(type, perf_counter, **fields)
+
+    def _player_note_indices(self):
+        """Indices into ``song.notes`` of the notes the user is expected to play."""
+        return [i for i, note in enumerate(self.song.notes) if self.scroll_mode.is_player_note(note)]
 
     def auto_scroll_loop(self):
         last_time = time.perf_counter()
@@ -146,7 +257,8 @@ class TimeScroller(QtCore.QObject):
                 new_target = self.scroll_mode.update(self.current_time, dt, self.scroll_speed)
                 loop_start = self._check_loop_crossing(self.current_time, new_target)
                 if loop_start is not None:
-                    self.set_time(loop_start)
+                    self._record('loop_wrap', time=loop_start)
+                    self._jump_to_time(loop_start)
                 else:
                     self.target_time = new_target
 
@@ -156,6 +268,9 @@ class TimeScroller(QtCore.QObject):
             else:
                 self.current_time = self.target_time
             self.current_time_changed.emit(self.current_time)
+            recorder = self.recorder
+            if recorder is not None:
+                recorder.sample_head(self.current_time)
 
             last_note = self.song.notes[-1]
             if self.current_time > last_note.start_time + last_note.duration:
@@ -166,9 +281,19 @@ class TimeScroller(QtCore.QObject):
     def stop(self):
         self.stop_thread = True
         self.thread.join()
+        if self.saving_recording:
+            self._save_recording()  # don't lose a recording being saved at exit
 
 
 class ScrollMode:
+    @classmethod
+    def parameter_groups(cls):
+        """Tunable parameters as ``[(group title, [TrackerParam, ...]), ...]``.
+
+        Most modes have none; the Follow modes expose their tracker's.
+        """
+        return []
+
     def __init__(self, scroller):
         self.scroller = scroller
         self.incoming_midi = []
@@ -202,13 +327,13 @@ class ScrollMode:
         if song is None:
             return
         # mark all notes as unplayed
-        self.set_time(0)
+        self.set_time(self.scroller.target_time)
 
     def set_time(self, new_time):
         """Called when the scroller is set to a new time"""
         # Stop active notes before time jump
         self.stop_all_midi()
-        self.reset_future_notes_played()
+        self.reset_future_notes_played(new_time)
 
     def check_midi(self):
         """Return all midi messages received since the last call"""
@@ -221,7 +346,15 @@ class ScrollMode:
         # Stop notes that might be from tracks changing away from autoplay
         self.stop_all_midi()
         self.track_modes = track_modes
-        self.reset_future_notes_played()
+        self.restart(self.restart_time())
+
+    def restart_time(self):
+        """Song time to restart from after a track-mode or parameter change."""
+        return self.scroller.target_time
+
+    def restart(self, time):
+        """Re-derive per-note state at ``time`` after a track-mode or parameter change."""
+        self.reset_future_notes_played(time)
 
     def stop_all_midi(self):
         """Stop all active MIDI notes"""
@@ -238,23 +371,30 @@ class ScrollMode:
         self.autoplay_volume = volume
 
     def set_play_line(self, seconds):
-        """Set the play-line offset. Most modes ignore it; follow mode uses it."""
+        """Set the play-line offset in song-seconds. Most modes ignore it; follow mode uses it."""
         self.play_line_seconds = seconds
 
     def set_patience(self, patience):
         """Set the wait/tempo tradeoff. Most modes ignore it; follow mode uses it."""
         self.patience = patience
 
-    def reset_future_notes_played(self):
-        """Reset played state of future notes based on current time and track modes
-        Also sets next_note_index to the first note after current time.
+    def reload_parameters(self):
+        """Re-read tunable parameters from config. Most modes have none."""
+
+    def is_player_note(self, note):
+        """Whether ``note`` is on a track the user plays (rather than autoplay/hidden)."""
+        return self.track_modes.get((note.part, note.staff), 'player') == 'player'
+
+    def reset_future_notes_played(self, time):
+        """Reset played state of notes at/after ``time`` based on track modes
+        Also sets next_note_index to the first note after ``time``.
         """
         if self.song is None:
             self.next_note_index = 0
             self.next_autoplay_check_index = 0
             return
 
-        index = self.song.index_of_note_starting_at(self.scroller.target_time)
+        index = self.song.index_of_note_starting_at(time)
         if index is None:
             # We're past all notes, set to end of song
             self.next_note_index = len(self.song.notes)
@@ -417,56 +557,47 @@ class FollowScrollMode(ScrollMode):
     :class:`FollowTracker` (see follow_tracker.py), which estimates the play head
     from matched MIDI note-on events. This class wires that tracker to the song,
     the track modes, the MIDI stream, the play-line buffer and the display.
+    Subclasses select a different position estimator via ``tracker_class``.
     """
+    tracker_class = FollowTracker
+
+    @classmethod
+    def parameter_groups(cls):
+        return [
+            ('Scroll controller (shared by all Follow modes)', cls.tracker_class.controller_parameters),
+            ('Position estimator', cls.tracker_class.estimator_parameters),
+        ]
 
     def __init__(self, scroller):
         self.tracker = None  # built once a song is set
         super().__init__(scroller)
 
-    def _build_tracker(self):
+    def _build_tracker(self, start_time):
         """(Re)create the tracker for the current song and track modes.
 
         Only notes on 'player' tracks participate in matching and gating; the
-        head is seeded at the scroller's current target time.
+        head is seeded at ``start_time``.
         """
         if self.song is None:
             self.tracker = None
             return
-        player_notes = [n for n in self.song.notes
-                        if self.track_modes.get((n.part, n.staff), 'player') == 'player']
-        self.tracker = FollowTracker(
-            player_notes,
+        player_notes = [n for n in self.song.notes if self.is_player_note(n)]
+        self.tracker = self.tracker_class.from_settings(
+            player_notes, config,
             initial_tempo=self.scroller.scroll_speed,
             buffer=self.play_line_seconds,
-            match_window=config['follow_match_window'],
-            correction_gain=config['follow_correction_gain'],
-            tempo_smoothing=config['follow_tempo_smoothing'],
-            tempo_clamp=tuple(config['follow_tempo_clamp']),
-            glide_tau=config['follow_glide_tau'],
             patience=self.patience,
-            patience_scale=config['follow_patience_scale'],
-            chord_window=config['follow_chord_window'],
-            chain_window=config['follow_chain_window'],
-            confidence_cap=config['follow_confidence_cap'],
-            confidence_decay_tau=config['follow_confidence_decay_tau'],
-            promote_base=config['follow_promote_base'],
-            promote_gain=config['follow_promote_gain'],
-            relocation_scale=config['follow_relocation_scale'],
         )
-        self.tracker.reset(self.scroller.target_time)
+        self.tracker.reset(start_time)
 
     def set_song(self, song):
         super().set_song(song)
-        self._build_tracker()
+        self._build_tracker(self.scroller.target_time)
 
     def set_time(self, new_time):
         super().set_time(new_time)
         if self.tracker is not None:
             self.tracker.reset(new_time)
-
-    def set_track_modes(self, track_modes):
-        super().set_track_modes(track_modes)
-        self._build_tracker()
 
     def set_play_line(self, seconds):
         super().set_play_line(seconds)
@@ -477,6 +608,21 @@ class FollowScrollMode(ScrollMode):
         super().set_patience(patience)
         if self.tracker is not None:
             self.tracker.set_patience(patience)
+
+    def reload_parameters(self):
+        # Rebuilding re-seeds the tracker at the current time, like a seek.
+        self.restart(self.restart_time())
+
+    def restart_time(self):
+        """Just before the note the head is waiting on, if it has reached one,
+        so a rebuild doesn't count that note as passed (and mark it played)."""
+        if self.tracker is None:
+            return super().restart_time()
+        return self.tracker.restart_time()
+
+    def restart(self, time):
+        super().restart(time)
+        self._build_tracker(time)
 
     def update(self, current_time, dt, scroll_speed):
         if self.tracker is None:
@@ -498,3 +644,48 @@ class FollowScrollMode(ScrollMode):
         return new_time
 
 
+class HMMFollowScrollMode(FollowScrollMode):
+    """Follow Player using the forward-filter (HMM) estimator (see score_followers.py)."""
+    tracker_class = HMMTracker
+
+
+class AlignFollowScrollMode(FollowScrollMode):
+    """Follow Player using the windowed re-alignment estimator (see score_followers.py)."""
+    tracker_class = AlignTracker
+
+
+class WarpFollowScrollMode(FollowScrollMode):
+    """Follow Player using the time-warp estimator (see warp_follower.py)."""
+    tracker_class = WarpTracker
+
+
+class ACCompanionFollowScrollMode(FollowScrollMode):
+    """Follow Player using the ACCompanion's score follower (see accompanion_follower.py)."""
+    tracker_class = ACCompanionTracker
+
+
+class ARHSMMFollowScrollMode(FollowScrollMode):
+    """Follow Player using Nakamura et al.'s autoregressive HSMM (see arhsmm_follower.py)."""
+    tracker_class = ARHSMMTracker
+
+
+# Scroll modes by config / combo-box name.
+SCROLL_MODES = {
+    'tempo': TempoScrollMode,
+    'wait': WaitScrollMode,
+    'follow': FollowScrollMode,
+    'follow_hmm': HMMFollowScrollMode,
+    'follow_align': AlignFollowScrollMode,
+    'follow_warp': WarpFollowScrollMode,
+    'follow_accomp': ACCompanionFollowScrollMode,
+    'follow_arhsmm': ARHSMMFollowScrollMode,
+}
+
+
+def follow_mode_settings():
+    """Current config values of every Follow-mode tracker parameter, by config key."""
+    keys = {'follow_tempo_clamp'}
+    for mode in SCROLL_MODES.values():
+        for _, params in mode.parameter_groups():
+            keys.update(p.key for p in params)
+    return {key: config[key] for key in sorted(keys)}

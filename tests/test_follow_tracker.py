@@ -5,7 +5,7 @@ note lists and hand-built note-on event streams, simulating the per-tick update
 loop that scroller.py runs in real time.
 """
 
-from pianofalls.follow_tracker import FollowTracker
+from pianofalls.follow_tracker import FollowTracker, START_LEAD
 from pianofalls.song import Note, Pitch
 
 
@@ -410,8 +410,22 @@ def test_reset_clears_state():
     tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.0)
     simulate(tracker, [(1.0, 60)], duration=1.5)
     tracker.reset(0.5)
-    assert tracker.head == 0.5
+    assert tracker.head == 1.0 - START_LEAD  # just before the first note after 0.5
     assert tracker.player_pos == float('-inf')
     assert tracker.tempo == tracker.nominal_tempo
     assert tracker.confidence == 0.0
     assert tracker._cand_index is None
+
+
+def test_restart_time_does_not_pass_the_waited_note():
+    """A rebuild restarts at the head while approaching the next note, but just
+    before that note once the head has reached it and is waiting."""
+    notes = make_notes([(1.0, 60), (2.0, 62)])
+    tracker = FollowTracker(notes, initial_tempo=1.0, buffer=0.5, patience=1.0)
+    tracker.reset(-2.0)
+    assert tracker.head == 1.0 - START_LEAD
+    tracker.update(0.2)  # into the buffer, waiting on the first note
+    assert tracker.head > 1.0
+    assert tracker.restart_time() == 1.0 - START_LEAD
+    simulate(tracker, [(0.3, 60)], duration=0.5)
+    assert tracker.restart_time() == tracker.head  # approaching the second note

@@ -236,25 +236,34 @@ class MusicXMLParser:
         merged_notes = []
         tied_notes = {}
         for ev in all_notes:
-            if not isinstance(ev, Note):
+            # Non-notes and unpitched notes (e.g. percussion, which has an
+            # <unpitched> element instead of <pitch>) cannot be tie-merged by
+            # pitch; pass them through unchanged.
+            if not isinstance(ev, Note) or ev.pitch is None:
                 merged_notes.append(ev)
                 continue
             tie_key = (ev.part, ev.staff, ev.pitch.midi_note)
             # Handle tie start/stop
             if 'stop' in ev.tie_types:
                 try:
-                    # This note is tied to a previous note; extend the duration of the previous note
-                    # and skip adding this note to the list
-                    tied_note = tied_notes.pop(tie_key)
-                    tied_note.duration = ev.start_time + ev.duration - tied_note.start_time
+                    # This note continues a tie begun earlier; extend the head note's
+                    # duration to cover this note and skip adding this note to the list.
+                    head_note = tied_notes.pop(tie_key)
+                    head_note.duration = ev.start_time + ev.duration - head_note.start_time
                 except KeyError:
                     print(f"Warning: Tie stop event without corresponding start event: {ev}")
                     print(f"   current ties: {tied_notes}")
+                    head_note = None
             else:
+                # First note of a tie (or an untied note): keep it in the output.
+                head_note = ev
                 merged_notes.append(ev)
 
-            if 'start' in ev.tie_types:  # note can be both a stop and start!
-                tied_notes[tie_key] = ev
+            if 'start' in ev.tie_types and head_note is not None:
+                # The tie continues into the next note; when the next 'stop' arrives it
+                # must keep extending the same head note, not this middle note (which is
+                # both a stop and a start for a chain of three or more tied notes).
+                tied_notes[tie_key] = head_note
 
         # offset all start times such that the first playable note starts at time 0
         offset = None
@@ -747,10 +756,10 @@ class MusicXMLPart(Part):
                 gn_start_quarters += gn.duration_quarters
                 if gn.start_quarters < 0:
                     # if grace note start time is negative, it must take time from the previous measure
-                    assert last_note.measure != gn.measure
+                    assert prev_note.measure != gn.measure
                     # move the note to the previous measure and adjust the start time
-                    gn.measure = last_note.measure
-                    gn.start_quarters += last_note.start_quarters + last_note.duration_quarters
+                    gn.measure = prev_note.measure
+                    gn.start_quarters += prev_note.start_quarters + prev_note.duration_quarters
 
 
 class DivisionsChange(Event):

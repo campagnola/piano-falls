@@ -1,6 +1,47 @@
 from .qt import QtWidgets, QtCore
 
 
+def _split_tokens(text):
+    """
+    Split a search string on commas that are not inside quotes.
+
+    Quotes (single or double) protect any commas they enclose so a value like
+    tag:"jazz, fusion" stays a single token.
+    """
+    tokens = []
+    current = []
+    quote = None
+    for ch in text:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            current.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            current.append(ch)
+        elif ch == ',':
+            tokens.append(''.join(current))
+            current = []
+        else:
+            current.append(ch)
+    tokens.append(''.join(current))
+    return tokens
+
+
+def _strip_quotes(value):
+    """Remove a single pair of matching surrounding quotes from value, if present."""
+    if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _quote_if_needed(value):
+    """Wrap value in double quotes when it contains a space or comma."""
+    if ' ' in value or ',' in value:
+        return f'"{value}"'
+    return value
+
+
 def parse_search_query(text):
     """
     Parse a comma-separated search string into structured filters.
@@ -12,6 +53,9 @@ def parse_search_query(text):
       tag:NAME    tag filter (matches full tag or leaf name, case-insensitive)
       plain text  filename substring match (case-insensitive)
 
+    Values may be wrapped in single or double quotes to include spaces or
+    commas, e.g. tag:"sight reading".
+
     Returns a dict with keys:
       'text'       list of lowercase text terms
       'rating_min' int or None
@@ -19,7 +63,7 @@ def parse_search_query(text):
       'tags'       list of lowercase tag strings
     """
     filters = {'text': [], 'rating_min': None, 'rating_max': None, 'tags': []}
-    for token in text.split(','):
+    for token in _split_tokens(text):
         token = token.strip()
         if not token:
             continue
@@ -42,21 +86,25 @@ def parse_search_query(text):
             except ValueError:
                 pass
         elif lower.startswith('tag:'):
-            tag = token[4:].strip()
+            tag = _strip_quotes(token[4:].strip())
             if tag:
                 filters['tags'].append(tag.lower())
         else:
-            filters['text'].append(lower)
+            filters['text'].append(_strip_quotes(token).lower())
     return filters
 
 
 def build_search_string(text_terms, rating_min, tags):
-    """Build a comma-separated search string from structured filter components."""
-    parts = list(text_terms)
+    """Build a comma-separated search string from structured filter components.
+
+    Text terms and tags containing spaces or commas are quoted so they parse
+    back as single tokens.
+    """
+    parts = [_quote_if_needed(term) for term in text_terms]
     if rating_min is not None and rating_min > 0:
         parts.append(f'rating>={rating_min}')
     for tag in tags:
-        parts.append(f'tag:{tag}')
+        parts.append(f'tag:{_quote_if_needed(tag)}')
     return ','.join(parts)
 
 

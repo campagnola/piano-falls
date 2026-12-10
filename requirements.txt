@@ -1,7 +1,7 @@
 # Core dependencies
 numpy
 mido
-rtmidi
+python-rtmidi
 qtpy
 pyqtgraph
 numba

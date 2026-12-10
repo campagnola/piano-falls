@@ -1,0 +1,13 @@
+diff --git a/lib/led-matrix.cc b/lib/led-matrix.cc
+index 3740da7..bb5e12a 100644
+--- a/lib/led-matrix.cc
++++ b/lib/led-matrix.cc
+@@ -644,7 +644,7 @@ RGBMatrix *RGBMatrix::CreateFromOptions(const RGBMatrix::Options &options,
+   }
+ 
+   // For the Pi4, we might need 2, maybe up to 4. Let's open up to 5.
+-  if (runtime_options.gpio_slowdown < 0 || runtime_options.gpio_slowdown > 5) {
++  if (runtime_options.gpio_slowdown < 0 || runtime_options.gpio_slowdown > 6) {
+     fprintf(stderr, "--led-slowdown-gpio=%d is outside usable range\n",
+             runtime_options.gpio_slowdown);
+     return NULL;

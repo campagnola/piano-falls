@@ -144,7 +144,12 @@ sudo systemctl disable --now avahi-daemon packagekit cups-browsed cups triggerha
 
 To reserve CPU core 3 for the matrix refresh thread, add ` isolcpus=3` to the end of the
 single line in `/boot/firmware/cmdline.txt`. It must be separated by a **space**, not a
-comma. Reboot afterwards. To check it worked, run `cat /sys/devices/system/cpu/isolated`;
+comma. The result should look like this, all on one line. Your `PARTUUID` will differ,
+and the `regdom` country code is the Wi-Fi country set in Imager:
+```
+console=serial0,115200 console=tty1 root=PARTUUID=xxxxxxxx-02 rootfstype=ext4 fsck.repair=yes rootwait cfg80211.ieee80211_regdom=US isolcpus=3
+```
+Reboot afterwards. To check it worked, run `cat /sys/devices/system/cpu/isolated`;
 it should print `3`.
 
 ### 3. Network: direct link to the host

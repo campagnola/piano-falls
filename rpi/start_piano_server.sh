@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the LED-matrix display server in the foreground. Needs root (GPIO access).
-# piano-display.service runs this at boot. To watch its output, including the live refresh
-# rate:  sudo systemctl stop piano-display && sudo ~/start_piano_server.sh
+# piano-display@<user>.service runs this at boot. To watch its output, including the live
+# refresh rate:  sudo systemctl stop piano-display@$USER && sudo ~/start_piano_server.sh
 #
 # These flags were tuned to get a usable refresh rate from 8 chained panels; see
 # README.md ("What the refresh rate depends on") before changing them.

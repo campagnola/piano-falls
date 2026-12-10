@@ -7,7 +7,7 @@ host PC, draws every frame (`pianofalls/rpi_display.py`), and streams raw RGB fr
 the Pi over a direct Ethernet cable.
 
 ```
-host PC (pianofalls.py)                      Raspberry Pi 4 ("raspiano")
+host PC (pianofalls.py)                      Raspberry Pi 4
   RPiRenderer ──► FrameSender ── TCP:1337 ──►  net_stream ──stdin──► ledcat ──► Bonnet ──► 8 panels
   10.10.10.2      512×64×3 bytes per frame      10.10.10.10            (rpi-rgb-led-matrix)
 ```
@@ -17,7 +17,7 @@ host PC (pianofalls.py)                      Raspberry Pi 4 ("raspiano")
 | File | Goes to (on the Pi) | Purpose |
 |---|---|---|
 | `start_piano_server.sh` | `~/start_piano_server.sh` | Runs the display server with the tuned panel settings (each flag is explained in the script) |
-| `piano-display.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
+| `piano-display@.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
 | `net_stream` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` | Listens on TCP/UDP and pipes the frames into `ledcat` |
 | `ledcat.cc` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` (replaces upstream's) | Reads RGB24 frames from stdin and draws them on the panels. Defaults are changed to `adafruit-hat-pwm` and 64×64 |
 | `rpi-rgb-led-matrix.patch` | applied to the library checkout | Allows `--led-slowdown-gpio=6` (upstream stops at 5) |
@@ -112,14 +112,13 @@ See Adafruit's [Bonnet guide](https://learn.adafruit.com/adafruit-rgb-matrix-bon
 
 ## Software setup on the Pi
 
-The current Pi (`raspiano`) runs Raspberry Pi OS based on Debian 12 "bookworm", 64-bit,
-with user `luke`.
+Tested on Raspberry Pi OS (64-bit) based on Debian 12 "bookworm".
 
 ### 1. Base OS
 
 1. Flash Raspberry Pi OS (64-bit) with Raspberry Pi Imager. Lite is enough; no desktop is
-   needed. In the Imager settings, set the hostname (`raspiano`) and user, enable SSH,
-   and enter your Wi-Fi details. Wi-Fi gives the Pi internet access and a way in.
+   needed. In the Imager settings, set a hostname and user, enable SSH, and enter your
+   Wi-Fi details. Wi-Fi gives the Pi internet access and a way in.
 2. In `sudo raspi-config` → Interface Options, disable VNC if it is enabled.
 3. Install the build tools:
    ```bash
@@ -159,9 +158,9 @@ sudo nmcli con mod "Wired connection 1" ipv4.method manual ipv4.addresses 10.10.
 sudo nmcli con up "Wired connection 1"
 ```
 
-On the host (replace `enp3s0` with its Ethernet interface):
+On the host (replace `<interface>` with its Ethernet interface, e.g. `eth0`):
 ```bash
-sudo nmcli con add type ethernet ifname enp3s0 con-name raspiano ipv4.method manual ipv4.addresses 10.10.10.2/24 ipv6.method disabled
+sudo nmcli con add type ethernet ifname <interface> con-name piano-pi ipv4.method manual ipv4.addresses 10.10.10.2/24 ipv6.method disabled
 ```
 
 The Pi's Ethernet adapter has broken Energy-Efficient-Ethernet power management, which
@@ -178,7 +177,7 @@ ethtool --set-eee eth0 eee off
 The display uses [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
 at commit `a3eea99`, the commit pinned by Adafruit's Bonnet installer, plus the files
 in this folder. Copy this `rpi/` folder to the Pi first (for example with
-`scp -r rpi raspiano:`), then:
+`scp -r rpi <user>@<pi-hostname>:`), then:
 
 ```bash
 mkdir -p ~/matrix && cd ~/matrix
@@ -208,12 +207,12 @@ GPIO4–GPIO18 jumper.
 
 ### 6. Start the server at boot
 
-`piano-display.service` runs `/home/luke/start_piano_server.sh`. If your user is not
-`luke`, change that path first.
+`piano-display@.service` is a template unit. The instance name is the user whose home
+directory holds `start_piano_server.sh`, so the commands below use `$USER`.
 ```bash
-sudo cp ~/rpi/piano-display.service /etc/systemd/system/
+sudo cp ~/rpi/piano-display@.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now piano-display
+sudo systemctl enable --now piano-display@$USER
 ```
 
 ## Running the display
@@ -233,12 +232,12 @@ sudo systemctl enable --now piano-display
 
 Managing the server on the Pi:
 ```bash
-systemctl status piano-display          # is it running?
-journalctl -u piano-display -b          # errors since boot
-sudo systemctl restart piano-display    # e.g. after changing start_piano_server.sh
+systemctl status piano-display@$USER        # is it running?
+journalctl -u piano-display@$USER -b        # errors since boot
+sudo systemctl restart piano-display@$USER  # e.g. after changing start_piano_server.sh
 
 # Run it in the foreground to see all output, including the live refresh rate:
-sudo systemctl stop piano-display && sudo ~/start_piano_server.sh
+sudo systemctl stop piano-display@$USER && sudo ~/start_piano_server.sh
 ```
 
 ## What the refresh rate depends on
@@ -248,7 +247,7 @@ usable refresh rate and smooth animation took all of the settings below. If one 
 is missing, the symptom is usually visible flicker, a low refresh rate, or stutter.
 
 With everything in place, the panels refresh at about 61 Hz (lowest 55.6 Hz), measured
-with `--led-show-refresh` on raspiano.
+with `--led-show-refresh`.
 
 **Panel refresh** (the library's refresh thread, running continuously):
 
@@ -283,9 +282,9 @@ slowdown 0–5, 8 and 11 PWM bits, and an LSB time of 50 ns.
   `isolcpus=3` is actually active.
 - **`ConnectionRefusedError` at startup, panels dark:** the server isn't running, or the
   Ethernet link is down. The app keeps running but never reconnects. Check with
-  `ping 10.10.10.10` from the host and `systemctl status piano-display` on the Pi, then
-  restart Piano Falls.
-- **Panels stay dark, or `systemctl status piano-display` shows it restarting or
+  `ping 10.10.10.10` from the host and `systemctl status piano-display@$USER` on the Pi,
+  then restart Piano Falls.
+- **Panels stay dark, or `systemctl status piano-display@$USER` shows it restarting or
   `failed`:** if the server crashes repeatedly, systemd stops retrying and marks it
-  failed. Run `journalctl -u piano-display -b` to see the errors, such as a rejected
-  `--led-*` flag or a failed GPIO setup.
+  failed. Run `journalctl -u piano-display@$USER -b` to see the errors, such as a
+  rejected `--led-*` flag or a failed GPIO setup.

@@ -9,8 +9,10 @@
 #                                         the GPIO4-GPIO18 jumper and onboard audio disabled.
 #   --led-rows=64 --led-cols=64 --led-chain=8   Eight 64x64 panels in one chain -> 512x64.
 #   --led-slowdown-gpio=6                 The Pi 4 toggles GPIO faster than this chain can
-#                                         follow. Upstream allows at most 5; 6 needs
-#                                         rpi-rgb-led-matrix.patch.
+#                                         follow. 6 is the lowest value that shows
+#                                         test_pattern.py cleanly on all 8 panels; 4 and 5
+#                                         glitch. The scale changes between library
+#                                         versions, so re-test after upgrading.
 #   --led-pwm-bits=10                     One bit less than the default 11: shorter refresh
 #                                         cycle for slightly less color depth.
 #   --led-pwm-dither-bits=0               No temporal dithering (the library default).

@@ -19,8 +19,7 @@ host PC (pianofalls.py)                      Raspberry Pi 4
 | `start_piano_server.sh` | `~/start_piano_server.sh` | Runs the display server with the tuned panel settings (each flag is explained in the script) |
 | `piano-display@.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
 | `net_stream` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` | Listens on TCP/UDP and pipes the frames into `ledcat` |
-| `ledcat.cc` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` (replaces upstream's) | Reads RGB24 frames from stdin and draws them on the panels. Defaults are changed to `adafruit-hat-pwm` and 64×64 |
-| `rpi-rgb-led-matrix.patch` | applied to the library checkout | Allows `--led-slowdown-gpio=6` (upstream stops at 5) |
+| `test_pattern.py` | anywhere | Streams a test pattern covering all 8 panels to the display server |
 | `hardware/` | — | 3D-printable frame: Blender model, STL exports, ChiTuBox print file, render |
 
 ## Hardware
@@ -180,37 +179,24 @@ ethtool --set-eee eth0 eee off
 ### 4. Build the matrix driver
 
 The display uses [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
-at commit `a3eea99`, the commit pinned by Adafruit's Bonnet installer, plus the files
-in this folder. Copy this `rpi/` folder to the Pi first (for example with
-`scp -r rpi <user>@<pi-hostname>:`), then:
+at commit `faa35bb`, unmodified. Its `ledcat` example draws the frames. Copy this `rpi/`
+folder to the Pi first (for example with `scp -r rpi <user>@<pi-hostname>:`), then:
 
 ```bash
 mkdir -p ~/matrix && cd ~/matrix
 git clone https://github.com/hzeller/rpi-rgb-led-matrix
 cd rpi-rgb-led-matrix
-git checkout a3eea997a9254b83ab2de97ae80d83588f696387
-git apply ~/rpi/rpi-rgb-led-matrix.patch
-cp ~/rpi/ledcat.cc ~/rpi/net_stream examples-api-use/
+git checkout faa35bb36e7bccee78dd8b433216f172d4a1a2d2
+cp ~/rpi/net_stream examples-api-use/
 make -C examples-api-use ledcat        # also builds lib/librgbmatrix
 cp ~/rpi/start_piano_server.sh ~/
 ```
 
-`net_stream` uses only the Python standard library.
+`net_stream` uses only the Python standard library. If you use a different library
+version, re-check `--led-slowdown-gpio` with the test pattern (step 6): what a given
+value means changes between versions.
 
-### 5. Test the panels
-
-Before involving the network, check the wiring and the Bonnet jumpers with the library's
-demo:
-```bash
-cd ~/matrix/rpi-rgb-led-matrix/examples-api-use
-make demo
-sudo ./demo -D0 --led-gpio-mapping=adafruit-hat-pwm --led-rows=64 --led-cols=64 --led-chain=8 --led-slowdown-gpio=6 --led-brightness=30
-```
-You should see a rotating square spanning all 8 panels. If the top and bottom halves of
-each panel show the same thing, the E jumper is missing. If nothing lights up, check the
-GPIO4–GPIO18 jumper.
-
-### 6. Start the server at boot
+### 5. Start the server at boot
 
 `piano-display@.service` is a template unit. The instance name is the user whose home
 directory holds `start_piano_server.sh`, so the commands below use `$USER`.
@@ -219,6 +205,21 @@ sudo cp ~/rpi/piano-display@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now piano-display@$USER
 ```
+
+### 6. Test the panels
+
+With the server running, stream a test pattern to it:
+```bash
+python3 ~/rpi/test_pattern.py      # Ctrl-C to stop
+```
+Each panel should show a border in its own color, with 1–8 dots in its top-left corner
+(1 at the bass end). Across the whole strip there should be a rainbow band, a fine
+checkerboard band, and a white line sweeping from end to end.
+- **Top and bottom halves of each panel show the same thing:** the E jumper is missing.
+- **Nothing lights up:** check the GPIO4–GPIO18 jumper.
+- **Panels out of order:** check the ribbon-cable chain.
+- **Stray or sparkling pixels, mostly in the checkerboard:** the GPIO timing is too
+  fast; raise `--led-slowdown-gpio` in `start_piano_server.sh`.
 
 ## Running the display
 
@@ -251,15 +252,15 @@ Eight chained 64×64 panels push the Pi and the library close to their limits. G
 usable refresh rate and smooth animation took all of the settings below. If one of them
 is missing, the symptom is usually visible flicker, a low refresh rate, or stutter.
 
-With everything in place, the panels refresh at about 61 Hz (lowest 55.6 Hz), measured
-with `--led-show-refresh`.
+With everything in place, the panels refresh at about 54 Hz, measured with
+`--led-show-refresh` while `test_pattern.py` was streaming.
 
 **Panel refresh** (the library's refresh thread, running continuously):
 
 | What | Where | Why |
 |---|---|---|
 | `adafruit-hat-pwm` mapping + GPIO4–GPIO18 jumper | `start_piano_server.sh`, Bonnet | The Pi's PWM hardware times the pulses instead of software |
-| `--led-slowdown-gpio=6` + library patch | `start_piano_server.sh`, `rpi-rgb-led-matrix.patch` | The Pi 4 toggles GPIO faster than this chain can follow. Upstream rejects anything above 5 |
+| `--led-slowdown-gpio=6` | `start_piano_server.sh` | The Pi 4 toggles GPIO faster than this chain can follow. Lower values glitch, and higher ones only lower the refresh rate |
 | `--led-pwm-bits=10` and the other `--led-*` flags | `start_piano_server.sh` | Each flag is explained in the script |
 | Built-in audio blacklisted | `/etc/modprobe.d/blacklist-rgb-matrix.conf` | The sound driver uses the same PWM hardware as the pwm mapping |
 | `isolcpus=3` | `/boot/firmware/cmdline.txt` | The library pins its refresh thread to core 3; this keeps everything else off that core |
@@ -273,7 +274,7 @@ with `--led-show-refresh`.
 | Direct Ethernet link, TCP | setup step 3 | Low and predictable latency |
 | EEE off on `eth0` | `/etc/rc.local` | The adapter's power saving drops packets, and TCP stalls to resend them |
 | Flush after every write, queue of at most 2 chunks | `net_stream` | Frames reach `ledcat` right away, and a slow display can't build up latency |
-| 60 frames/s cap | `ledcat.cc` | Limits how often the image changes; the panel refresh itself is not affected |
+| 60 frames/s cap | upstream `ledcat` | Limits how often the image changes; the panel refresh itself is not affected |
 
 `--led-pwm-lsb-nanoseconds` is left at its default of 130 ns. Shorter times raise the
 refresh rate but can cause ghosting. Other settings that were tested and not used:

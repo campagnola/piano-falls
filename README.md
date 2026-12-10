@@ -1,11 +1,23 @@
 # Piano Falls
 
-Piano Falls is a piano practice tool that shows sheet music as a "waterfall": notes fall
-toward the keys they belong to, and you play each one as it reaches the play line. It
-listens to a MIDI keyboard, so it knows what you are playing. It can wait for you, follow
-you, or play some parts for you.
+Piano Falls is a different way to play the piano. Music appears as a "waterfall" of
+notes falling toward the keys they belong to. You play each note when it reaches the
+keyboard. There's no notation to decode: the music shows you which key to press and
+when, right where your hands are.
 
-It runs as a PyQt desktop app on a PC connected to a digital piano. The waterfall can be
+Think of it as a kind of sheet music that takes minutes to learn instead of years:
+
+- **Complete beginners can play simple pieces right away.** In *Wait for Player* mode,
+  the music waits for you to find each note, so nobody gets left behind.
+- **Several people can play together with no rehearsal.** Give each person a track or a
+  hand in its own color, and anyone who walks up can join in.
+- **Parts you don't play can play themselves.** The app can autoplay any track through
+  the piano, so a single player can carry the melody over a full accompaniment.
+- **It's also a practice tool.** Slow a piece down, loop the hard passages, and let the
+  app follow your tempo as you get better.
+
+Piano Falls listens to the piano over MIDI, so it always knows what you are playing. It
+runs as a PyQt desktop app on a PC connected to a digital piano. The waterfall can be
 shown on an ordinary monitor, or on a display mounted on the piano itself: either a
 projector or a strip of LED panels behind the keys (see [Piano displays](#piano-displays)).
 

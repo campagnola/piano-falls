@@ -1,0 +1,15 @@
+[Unit]
+Description=Piano Falls LED-matrix display server
+After=network.target
+
+[Service]
+ExecStart=/home/luke/start_piano_server.sh
+Restart=always
+RestartSec=2
+# ledcat prints the refresh rate on every panel refresh (--led-show-refresh); keep that
+# out of the journal but keep errors.
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,10 @@
 //
 // This code is public domain
 // (but note, that the led-matrix library this depends on is GPL v2)
+//
+// Piano Falls copy of upstream examples-api-use/ledcat.cc: only the defaults
+// differ (Adafruit Bonnet PWM mapping, 64x64 panels). The panel settings that
+// matter are passed as --led-* flags by start_piano_server.sh.
 
 #include "led-matrix.h"
 
@@ -67,6 +71,8 @@ int main(int argc, char *argv[]) {
       }
     }
 
+    // Cap at FPS frames/s. The panel refresh runs in the library's own thread,
+    // so this only limits how often the image changes.
     struct timespec end;
     timespec_get(&end, TIME_UTC);
     long tudiff = (end.tv_nsec / 1000 + end.tv_sec * 1000000) - (start.tv_nsec / 1000 + start.tv_sec * 1000000);

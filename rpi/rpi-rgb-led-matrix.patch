@@ -1,3 +1,10 @@
+Piano Falls patch for hzeller/rpi-rgb-led-matrix at a3eea997a9254b83ab2de97ae80d83588f696387.
+
+Raises the --led-slowdown-gpio limit from 5 to 6. Eight chained 64x64 panels on a Pi 4
+need slowdown 6 (set in start_piano_server.sh), which the unpatched library rejects.
+
+Apply in the library checkout with: git apply rpi-rgb-led-matrix.patch
+
 diff --git a/lib/led-matrix.cc b/lib/led-matrix.cc
 index 3740da7..bb5e12a 100644
 --- a/lib/led-matrix.cc

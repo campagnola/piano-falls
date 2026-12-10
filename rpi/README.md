@@ -16,11 +16,12 @@ host PC (pianofalls.py)                      Raspberry Pi 4 ("raspiano")
 
 | File | Goes to (on the Pi) | Purpose |
 |---|---|---|
-| `start_piano_server.sh` | `~/start_piano_server.sh` | Starts the display server with the panel settings |
+| `start_piano_server.sh` | `~/start_piano_server.sh` | Runs the display server with the tuned panel settings (each flag is explained in the script) |
+| `piano-display.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
 | `net_stream` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` | Listens on TCP/UDP and pipes the frames into `ledcat` |
 | `ledcat.cc` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` (replaces upstream's) | Reads RGB24 frames from stdin and draws them on the panels. Defaults are changed to `adafruit-hat-pwm` and 64×64 |
 | `rpi-rgb-led-matrix.patch` | applied to the library checkout | Allows `--led-slowdown-gpio=6` (upstream stops at 5) |
-| `hardware/bracket_model.blend` | — | Blender model of the bracket |
+| `hardware/` | — | 3D-printable frame: Blender model, STL exports, ChiTuBox print file, render |
 
 ## Hardware
 
@@ -33,14 +34,40 @@ host PC (pianofalls.py)                      Raspberry Pi 4 ("raspiano")
 | 8 | 64×64 RGB LED Matrix Panel, 2.5 mm pitch, 45° curb-cut | [5407](https://www.adafruit.com/product/5407) |
 | 1 | 5V 10A switching power supply | [658](https://www.adafruit.com/product/658) |
 
-You also need a microSD card, a USB-C supply for the Pi, and an Ethernet cable from the Pi
-to the host PC. The host needs a free Ethernet port; it uses Wi-Fi for everything else.
+You also need:
+- a microSD card and a USB-C supply for the Pi
+- an Ethernet cable from the Pi to the host PC (the host needs a free Ethernet port and
+  uses Wi-Fi for everything else)
+- the frame parts listed under [Frame](#frame-3d-printed): printed parts, 56 M3 screws,
+  and an aluminum extrusion rail
 
 The 5407 panels are 160×160 mm each, so the eight together are 1280 mm wide. A
 piano keyboard is about 1225 mm wide. The renderer draws the 88 keys between pixel
 columns 10 and 501 (`bounds` in the config below), which is 491 px × 2.5 mm ≈ 1228 mm.
 
 The panels use 1/32 scan with five address lines (A–E).
+
+### Frame (3D-printed)
+
+![Panel strip on its frame, sitting on the back of an FP-5](hardware/assembly.png)
+
+The printed parts do three jobs. They bolt the panels together into one rigid strip,
+which takes 56 M3 screws. They clamp the strip to an aluminum extrusion rail behind the
+panels. And they hold the strip upright on top of the keyboard.
+
+| File | Contents |
+|---|---|
+| `hardware/bracket_model.blend` | The whole assembly in Blender: panels, connectors, rail, legs, the Pi, and a stand-in for the FP-5 keyboard |
+| `hardware/top_bracket.stl` | Top connector between neighbouring panels. It has a slot that holds the rail |
+| `hardware/bottom_bracket.stl` | Bottom connector between neighbouring panels |
+| `hardware/leg.stl` | Leg that rests on the keyboard |
+| `hardware/piano_screen_parts.chitubox` | The parts laid out with supports, ready to slice for a resin printer |
+
+- **Rail:** in the model it is about 1250 mm long with a 30 × 12 mm profile. No source
+  has been found for it yet. Check the slot in `top_bracket.stl` against any profile you
+  find before ordering.
+- **Legs:** shaped to sit on a Roland FP-5. Other keyboards will need the legs changed in
+  the Blender model.
 
 ### Bonnet soldering
 
@@ -85,7 +112,8 @@ See Adafruit's [Bonnet guide](https://learn.adafruit.com/adafruit-rgb-matrix-bon
 
 ## Software setup on the Pi
 
-The current Pi (`raspiano`) runs Raspberry Pi OS based on Debian 12 "bookworm", 64-bit.
+The current Pi (`raspiano`) runs Raspberry Pi OS based on Debian 12 "bookworm", 64-bit,
+with user `luke`.
 
 ### 1. Base OS
 
@@ -96,7 +124,7 @@ The current Pi (`raspiano`) runs Raspberry Pi OS based on Debian 12 "bookworm", 
 3. Install the build tools:
    ```bash
    sudo apt update
-   sudo apt install -y git build-essential python-is-python3 ethtool
+   sudo apt install -y git build-essential ethtool
    ```
 4. If you installed the desktop image, remove it and stop the display manager:
    ```bash
@@ -105,9 +133,6 @@ The current Pi (`raspiano`) runs Raspberry Pi OS based on Debian 12 "bookworm", 
    ```
 
 ### 2. Reduce timing jitter
-
-The panels are refreshed by bit-banging GPIO from user space. Anything else that runs on
-the Pi causes visible flicker.
 
 ```bash
 # Built-in audio shares the PWM hardware with the quality mod: it must be disabled
@@ -118,7 +143,7 @@ sudo systemctl disable --now man-db.timer apt-daily.timer dpkg-db-backup.timer a
 sudo systemctl disable --now avahi-daemon packagekit cups-browsed cups triggerhappy
 ```
 
-Reserve CPU core 3 for the matrix refresh thread: add ` isolcpus=3` to the end of the
+To reserve CPU core 3 for the matrix refresh thread, add ` isolcpus=3` to the end of the
 single line in `/boot/firmware/cmdline.txt`. It must be separated by a **space**, not a
 comma. Reboot afterwards. To check it worked, run `cat /sys/devices/system/cpu/isolated`;
 it should print `3`.
@@ -181,15 +206,20 @@ You should see a rotating square spanning all 8 panels. If the top and bottom ha
 each panel show the same thing, the E jumper is missing. If nothing lights up, check the
 GPIO4–GPIO18 jumper.
 
+### 6. Start the server at boot
+
+`piano-display.service` runs `/home/luke/start_piano_server.sh`. If your user is not
+`luke`, change that path first.
+```bash
+sudo cp ~/rpi/piano-display.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now piano-display
+```
+
 ## Running the display
 
-1. On the Pi, start the server. It does not start at boot. Log in with `ssh raspiano`,
-   then run:
-   ```bash
-   ~/start_piano_server.sh
-   ```
-   This runs `net_stream` on TCP port 1337 in the background. `net_stream` starts
-   `ledcat` with the panel options below and feeds it each frame it receives.
+1. The Pi starts the display server at boot. It listens on TCP port 1337 and comes back
+   up on its own if it crashes.
 2. On the host, enable the display in `~/.pianofalls/config.json`:
    ```json
    "rpi_display": {"ip_address": "10.10.10.10", "port": 1337, "udp": false,
@@ -198,36 +228,64 @@ GPIO4–GPIO18 jumper.
    `resolution` is `[rows, columns]`. `bounds` are the first and last pixel columns that
    the 88 keys are drawn across; adjust them to line the notes up with the physical keys.
 3. Start Piano Falls (`python pianofalls.py`). It connects to the Pi only once, at
-   startup, so start the server first (see Troubleshooting if you didn't). When Piano
+   startup, so the Pi must already be up (see Troubleshooting if it wasn't). When Piano
    Falls exits, it sends a blank frame to clear the panels.
 
-### Server options
+Managing the server on the Pi:
+```bash
+systemctl status piano-display          # is it running?
+journalctl -u piano-display -b          # errors since boot
+sudo systemctl restart piano-display    # e.g. after changing start_piano_server.sh
 
-`start_piano_server.sh` passes these to `ledcat`:
+# Run it in the foreground to see all output, including the live refresh rate:
+sudo systemctl stop piano-display && sudo ~/start_piano_server.sh
+```
 
-| Option | Why |
-|---|---|
-| `--led-gpio-mapping=adafruit-hat-pwm` | Bonnet pinout using hardware PWM (needs the GPIO4–GPIO18 jumper) |
-| `--led-rows=64 --led-cols=64 --led-chain=8` | Eight 64×64 panels in one chain → 512×64 |
-| `--led-slowdown-gpio=6` | The Pi 4 drives GPIO faster than these panels can follow; 6 needs the library patch |
-| `--led-pwm-bits=10 --led-pwm-dither-bits=0` | Fewer color bits than the default 11, for a higher refresh rate |
-| `--led-brightness=70` | Keeps the current draw well within the 10 A supply |
-| `--led-show-refresh` | Prints the refresh rate (discarded, since the script sends output to `/dev/null`) |
+## What the refresh rate depends on
 
-To stop the server: `ssh raspiano sudo pkill -f net_stream`.
+Eight chained 64×64 panels push the Pi and the library close to their limits. Getting a
+usable refresh rate and smooth animation took all of the settings below. If one of them
+is missing, the symptom is usually visible flicker, a low refresh rate, or stutter.
+
+With everything in place, the panels refresh at about 61 Hz (lowest 55.6 Hz), measured
+with `--led-show-refresh` on raspiano.
+
+**Panel refresh** (the library's refresh thread, running continuously):
+
+| What | Where | Why |
+|---|---|---|
+| `adafruit-hat-pwm` mapping + GPIO4–GPIO18 jumper | `start_piano_server.sh`, Bonnet | The Pi's PWM hardware times the pulses instead of software |
+| `--led-slowdown-gpio=6` + library patch | `start_piano_server.sh`, `rpi-rgb-led-matrix.patch` | The Pi 4 toggles GPIO faster than this chain can follow. Upstream rejects anything above 5 |
+| `--led-pwm-bits=10` and the other `--led-*` flags | `start_piano_server.sh` | Each flag is explained in the script |
+| Built-in audio blacklisted | `/etc/modprobe.d/blacklist-rgb-matrix.conf` | The sound driver uses the same PWM hardware as the pwm mapping |
+| `isolcpus=3` | `/boot/firmware/cmdline.txt` | The library pins its refresh thread to core 3; this keeps everything else off that core |
+| Background timers and services disabled | setup step 2 | They cause periodic glitches |
+
+**Frame delivery** (new images from the host, at most 60 per second):
+
+| What | Where | Why |
+|---|---|---|
+| Render only when something changed, send only the newest frame | `pianofalls/rpi_display.py` | No work when idle, and slow sends never build up a backlog |
+| Direct Ethernet link, TCP | setup step 3 | Low and predictable latency |
+| EEE off on `eth0` | `/etc/rc.local` | The adapter's power saving drops packets, and TCP stalls to resend them |
+| Flush after every write, queue of at most 2 chunks | `net_stream` | Frames reach `ledcat` right away, and a slow display can't build up latency |
+| 60 frames/s cap | `ledcat.cc` | Limits how often the image changes; the panel refresh itself is not affected |
+
+`--led-pwm-lsb-nanoseconds` is left at its default of 130 ns. Shorter times raise the
+refresh rate but can cause ghosting. Other settings that were tested and not used:
+slowdown 0–5, 8 and 11 PWM bits, and an LSB time of 50 ns.
 
 ## Troubleshooting
 
 - **Stuttering or frozen frames:** check that EEE is off on `eth0` (see step 3).
-- **Flicker or sparkles:** make sure audio is blacklisted, the timers and services are
-  disabled, and `isolcpus=3` is actually active. Raising `--led-slowdown-gpio` or lowering
-  `--led-pwm-bits` can also help.
+- **Flicker or sparkles:** check everything under
+  [What the refresh rate depends on](#what-the-refresh-rate-depends-on), especially that
+  `isolcpus=3` is actually active.
 - **`ConnectionRefusedError` at startup, panels dark:** the server isn't running, or the
   Ethernet link is down. The app keeps running but never reconnects. Check with
-  `ping 10.10.10.10` from the host, then start the server and restart Piano Falls.
-- **Server exits right away, or panels stay dark with no error:** `start_piano_server.sh`
-  sends the server's output to `/dev/null`, which hides errors such as a rejected
-  `--led-*` flag or a failed GPIO setup. To see them, SSH in, `cd` to
-  `~/matrix/rpi-rgb-led-matrix/examples-api-use`, and run the `sudo python net_stream ...`
-  line from `start_piano_server.sh` in the foreground, without the trailing
-  `> /dev/null &`.
+  `ping 10.10.10.10` from the host and `systemctl status piano-display` on the Pi, then
+  restart Piano Falls.
+- **Panels stay dark, or `systemctl status piano-display` shows it restarting or
+  `failed`:** if the server crashes repeatedly, systemd stops retrying and marks it
+  failed. Run `journalctl -u piano-display -b` to see the errors, such as a rejected
+  `--led-*` flag or a failed GPIO setup.

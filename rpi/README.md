@@ -179,22 +179,28 @@ ethtool --set-eee eth0 eee off
 ### 4. Build the matrix driver
 
 The display uses [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
-at commit `faa35bb`, unmodified. Its `ledcat` example draws the frames. Copy this `rpi/`
-folder to the Pi first (for example with `scp -r rpi <user>@<pi-hostname>:`), then:
+with one added commit, on the `split-slowdown` branch of
+[campagnola/rpi-rgb-led-matrix](https://github.com/campagnola/rpi-rgb-led-matrix/tree/split-slowdown).
+That commit adds the `--led-slowdown-data` and `--led-slowdown-clock` flags (see
+[What the refresh rate depends on](#what-the-refresh-rate-depends-on)); use it until those
+flags are available upstream
+([hzeller/rpi-rgb-led-matrix#1922](https://github.com/hzeller/rpi-rgb-led-matrix/pull/1922)).
+Its `ledcat` example draws the frames. Copy this `rpi/` folder to the Pi
+first (for example with `scp -r rpi <user>@<pi-hostname>:`), then:
 
 ```bash
 mkdir -p ~/matrix && cd ~/matrix
-git clone https://github.com/hzeller/rpi-rgb-led-matrix
+git clone -b split-slowdown https://github.com/campagnola/rpi-rgb-led-matrix
 cd rpi-rgb-led-matrix
-git checkout faa35bb36e7bccee78dd8b433216f172d4a1a2d2
+git checkout 9224fd53f720008d87aeb34905069d2403655a6d
 cp ~/rpi/net_stream examples-api-use/
 make -C examples-api-use ledcat        # also builds lib/librgbmatrix
 cp ~/rpi/start_piano_server.sh ~/
 ```
 
 `net_stream` uses only the Python standard library. If you use a different library
-version, re-check `--led-slowdown-gpio` with the test pattern (step 6): what a given
-value means changes between versions.
+version, re-check the slowdown flags with the test pattern (step 6): what a given value
+means changes between versions.
 
 ### 5. Start the server at boot
 
@@ -219,7 +225,8 @@ checkerboard band, and a white line sweeping from end to end.
 - **Nothing lights up:** check the GPIO4–GPIO18 jumper.
 - **Panels out of order:** check the ribbon-cable chain.
 - **Stray or sparkling pixels, mostly in the checkerboard:** the GPIO timing is too
-  fast; raise `--led-slowdown-gpio` in `start_piano_server.sh`.
+  fast; raise `--led-slowdown-data` and `--led-slowdown-clock` in
+  `start_piano_server.sh`.
 
 ## Running the display
 
@@ -252,7 +259,7 @@ Eight chained 64×64 panels push the Pi and the library close to their limits. G
 usable refresh rate and smooth animation took all of the settings below. If one of them
 is missing, the symptom is usually visible flicker, a low refresh rate, or stutter.
 
-With everything in place, the panels refresh at about 54 Hz, measured with
+With everything in place, the panels refresh at about 68 Hz, measured with
 `--led-show-refresh` while `test_pattern.py` was streaming.
 
 **Panel refresh** (the library's refresh thread, running continuously):
@@ -260,7 +267,7 @@ With everything in place, the panels refresh at about 54 Hz, measured with
 | What | Where | Why |
 |---|---|---|
 | `adafruit-hat-pwm` mapping + GPIO4–GPIO18 jumper | `start_piano_server.sh`, Bonnet | The Pi's PWM hardware times the pulses instead of software |
-| `--led-slowdown-gpio=6` | `start_piano_server.sh` | The Pi 4 toggles GPIO faster than this chain can follow. Lower values glitch, and higher ones only lower the refresh rate |
+| `--led-slowdown-data=7 --led-slowdown-clock=4` | `start_piano_server.sh` | The Pi 4 toggles GPIO faster than this chain can follow. Clocking in pixel data takes most of each refresh. Each column needs time after its data is set (at least 6) and after the clock rises (at least 3); these values add one of margin to each. Tuning the two separately gives ~68 Hz, against ~54 Hz with `--led-slowdown-gpio=6` alone |
 | `--led-pwm-bits=10` and the other `--led-*` flags | `start_piano_server.sh` | Each flag is explained in the script |
 | Built-in audio blacklisted | `/etc/modprobe.d/blacklist-rgb-matrix.conf` | The sound driver uses the same PWM hardware as the pwm mapping |
 | `isolcpus=3` | `/boot/firmware/cmdline.txt` | The library pins its refresh thread to core 3; this keeps everything else off that core |
@@ -278,7 +285,8 @@ With everything in place, the panels refresh at about 54 Hz, measured with
 
 `--led-pwm-lsb-nanoseconds` is left at its default of 130 ns. Shorter times raise the
 refresh rate but can cause ghosting. Other settings that were tested and not used:
-slowdown 0–5, 8 and 11 PWM bits, and an LSB time of 50 ns.
+`--led-slowdown-gpio` 0–5 on its own, data slowdown 3–5, clock slowdown 1–2, 8 and 11
+PWM bits, and an LSB time of 50 ns.
 
 ## Troubleshooting
 

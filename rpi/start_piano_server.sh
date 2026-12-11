@@ -10,9 +10,14 @@
 #   --led-rows=64 --led-cols=64 --led-chain=8   Eight 64x64 panels in one chain -> 512x64.
 #   --led-slowdown-gpio=6                 The Pi 4 toggles GPIO faster than this chain can
 #                                         follow. 6 is the lowest value that shows
-#                                         test_pattern.py cleanly on all 8 panels; 4 and 5
-#                                         glitch. The scale changes between library
-#                                         versions, so re-test after upgrading.
+#                                         test_pattern.py cleanly on all 8 panels.
+#   --led-slowdown-data=7                 While clocking in pixels, these replace
+#   --led-slowdown-clock=4                --led-slowdown-gpio: the slowdown after setting
+#                                         each column's data, and after raising the
+#                                         clock. The lowest clean values are 6 and 3;
+#                                         these add one of margin. The scale changes
+#                                         between library versions, so re-test after
+#                                         upgrading.
 #   --led-pwm-bits=10                     One bit less than the default 11: shorter refresh
 #                                         cycle for slightly less color depth.
 #   --led-pwm-dither-bits=0               No temporal dithering (the library default).
@@ -22,7 +27,7 @@
 exec python3 "$(dirname "$0")/matrix/rpi-rgb-led-matrix/examples-api-use/net_stream" 1337 tcp \
     --led-gpio-mapping=adafruit-hat-pwm \
     --led-rows=64 --led-cols=64 --led-chain=8 \
-    --led-slowdown-gpio=6 \
+    --led-slowdown-gpio=6 --led-slowdown-data=7 --led-slowdown-clock=4 \
     --led-pwm-bits=10 --led-pwm-dither-bits=0 \
     --led-brightness=70 \
     --led-show-refresh

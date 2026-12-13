@@ -1,4 +1,5 @@
 *.pyc
+__pycache__/
 music_files/*
 .claude
 CLAUDE*

@@ -15,7 +15,7 @@ def interpolate_frames(frame1, frame2, s, gamma=0.5):
     return np.clip(interp, 0, 255).astype('uint8')
 
 
-@numba.jit(nopython=True)
+@numba.jit(nopython=True, cache=True)
 def draw_interpolated_line(frame, row, col1, col2, color, gamma=0.5):
     irow = int(row)
     row_fraction = row % 1
@@ -26,7 +26,7 @@ def draw_interpolated_line(frame, row, col1, col2, color, gamma=0.5):
     return (irow, irow+1), (1-row_fraction, row_fraction)
 
 
-@numba.jit(nopython=True)
+@numba.jit(nopython=True, cache=True)
 def draw_interpolated_box(frame, y1, y2, col1, col2, colors, gamma=0.5):
     """
     Row1 and row2 are floats representing the top and bottom of the box to draw.

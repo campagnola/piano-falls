@@ -65,6 +65,7 @@ class View(QtWidgets.QGraphicsView):
 
     def on_midi_message(self, midi_input, msg):
         self.keyboard.midi_message(msg)
+        self.waterfall.effects.midi_message(msg)
 
     def paintEvent(self, event):
         now = time.perf_counter()

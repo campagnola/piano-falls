@@ -112,26 +112,11 @@ alternatives built on the same controller so they can be compared side by side.
 import bisect
 import math
 from collections import deque
-from dataclasses import dataclass
+from .params import Param
 
 
 # Song-seconds between a reset's start position and the first note after it.
 START_LEAD = 1e-3
-
-
-@dataclass(frozen=True)
-class TrackerParam:
-    """Describes one tunable tracker parameter, for building the tracker from
-    config and for exposing the value in the scroll-mode parameter dialog."""
-    name: str  # tracker constructor keyword
-    key: str  # config key holding the value
-    label: str
-    minimum: float
-    maximum: float
-    step: float
-    decimals: int = 2
-    kind: type = float  # float or int
-    tooltip: str = ''
 
 
 class FollowTrackerBase:
@@ -148,16 +133,16 @@ class FollowTrackerBase:
 
     # Controller parameters shared by every Follow mode (their config keys are shared too).
     controller_parameters = [
-        TrackerParam('correction_gain', 'follow_correction_gain', 'Correction gain', 0.0, 1.0, 0.05,
-                     tooltip='Fraction of the head/player error closed on each match.'),
-        TrackerParam('tempo_smoothing', 'follow_tempo_smoothing', 'Tempo smoothing', 0.0, 1.0, 0.05,
-                     tooltip='EMA weight for newly measured tempo (higher = reacts faster).'),
-        TrackerParam('glide_tau', 'follow_glide_tau', 'Glide tau (s)', 0.01, 5.0, 0.1,
-                     tooltip='Easing time constant when gliding to a stop at a gated note.'),
-        TrackerParam('patience_scale', 'follow_patience_scale', 'Patience scale (s)', 0.0, 10.0, 0.1,
-                     tooltip='Wait timeout at the midpoint of the Wait/Tempo slider.'),
-        TrackerParam('catchup_tau', 'follow_catchup_tau', 'Catch-up tau (s)', 0.0, 5.0, 0.05,
-                     tooltip='Time constant for easing in head corrections (0 = jump at once).'),
+        Param('correction_gain', 'follow_correction_gain', 'Correction gain', 0.0, 1.0, 0.05,
+              tooltip='Fraction of the head/player error closed on each match.'),
+        Param('tempo_smoothing', 'follow_tempo_smoothing', 'Tempo smoothing', 0.0, 1.0, 0.05,
+              tooltip='EMA weight for newly measured tempo (higher = reacts faster).'),
+        Param('glide_tau', 'follow_glide_tau', 'Glide tau (s)', 0.01, 5.0, 0.1,
+              tooltip='Easing time constant when gliding to a stop at a gated note.'),
+        Param('patience_scale', 'follow_patience_scale', 'Patience scale (s)', 0.0, 10.0, 0.1,
+              tooltip='Wait timeout at the midpoint of the Wait/Tempo slider.'),
+        Param('catchup_tau', 'follow_catchup_tau', 'Catch-up tau (s)', 0.0, 5.0, 0.05,
+              tooltip='Time constant for easing in head corrections (0 = jump at once).'),
     ]
     # Estimator-specific parameters; overridden by subclasses.
     estimator_parameters = []
@@ -489,22 +474,22 @@ class FollowTracker(FollowTrackerBase):
     """
 
     estimator_parameters = [
-        TrackerParam('match_window', 'follow_match_window', 'Match window (s)', 0.1, 10.0, 0.1,
-                     tooltip='Song-seconds either side of the gate to search for a matching note.'),
-        TrackerParam('chord_window', 'follow_chord_window', 'Chord window (s)', 0.0, 1.0, 0.01,
-                     tooltip='Song-seconds ahead of the gate that count as the current note/chord.'),
-        TrackerParam('chain_window', 'follow_chain_window', 'Chain window (s)', 0.0, 10.0, 0.1,
-                     tooltip='Max spacing between consecutive notes of a candidate run.'),
-        TrackerParam('confidence_cap', 'follow_confidence_cap', 'Confidence cap', 0.0, 50.0, 0.5,
-                     tooltip='Maximum primary confidence (each consistent note adds 1).'),
-        TrackerParam('confidence_decay_tau', 'follow_confidence_decay_tau', 'Confidence decay tau (s)',
-                     0.1, 60.0, 0.5, tooltip='Decay time constant for confidence and candidate support.'),
-        TrackerParam('promote_base', 'follow_promote_base', 'Promote base', 0.0, 20.0, 0.1,
-                     tooltip='Candidate support needed to relocate; >1 means a lone note never jumps.'),
-        TrackerParam('promote_gain', 'follow_promote_gain', 'Promote gain', 0.0, 10.0, 0.1,
-                     tooltip='Extra support needed per unit of primary confidence (incumbency).'),
-        TrackerParam('relocation_scale', 'follow_relocation_scale', 'Relocation scale (s)', 0.01, 20.0, 0.1,
-                     tooltip="How fast a candidate's per-note worth decays with distance."),
+        Param('match_window', 'follow_match_window', 'Match window (s)', 0.1, 10.0, 0.1,
+              tooltip='Song-seconds either side of the gate to search for a matching note.'),
+        Param('chord_window', 'follow_chord_window', 'Chord window (s)', 0.0, 1.0, 0.01,
+              tooltip='Song-seconds ahead of the gate that count as the current note/chord.'),
+        Param('chain_window', 'follow_chain_window', 'Chain window (s)', 0.0, 10.0, 0.1,
+              tooltip='Max spacing between consecutive notes of a candidate run.'),
+        Param('confidence_cap', 'follow_confidence_cap', 'Confidence cap', 0.0, 50.0, 0.5,
+              tooltip='Maximum primary confidence (each consistent note adds 1).'),
+        Param('confidence_decay_tau', 'follow_confidence_decay_tau', 'Confidence decay tau (s)',
+              0.1, 60.0, 0.5, tooltip='Decay time constant for confidence and candidate support.'),
+        Param('promote_base', 'follow_promote_base', 'Promote base', 0.0, 20.0, 0.1,
+              tooltip='Candidate support needed to relocate; >1 means a lone note never jumps.'),
+        Param('promote_gain', 'follow_promote_gain', 'Promote gain', 0.0, 10.0, 0.1,
+              tooltip='Extra support needed per unit of primary confidence (incumbency).'),
+        Param('relocation_scale', 'follow_relocation_scale', 'Relocation scale (s)', 0.01, 20.0, 0.1,
+              tooltip="How fast a candidate's per-note worth decays with distance."),
     ]
 
     def __init__(self, notes, *, match_window=2.0,

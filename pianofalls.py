@@ -75,6 +75,8 @@ if __name__ == '__main__':
         w.song_info_panel.zoom_changed.connect(renderer.set_zoom)
         w.ctrl_panel.play_line_changed.connect(renderer.set_play_line)
         renderer.set_play_line(w.ctrl_panel.play_line_spin.value())
+        w.ctrl_panel.effects_changed.connect(renderer.effect_layer.reload)
+        renderer.connect_midi_input(midi_input)
         # watcher = GraphicsViewUpdateWatcher(w.view)
         # watcher.new_frame.connect(sender.send_frame)
 

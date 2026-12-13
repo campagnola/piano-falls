@@ -1,6 +1,7 @@
 from .qt import QtCore, QtGui, QtWidgets, GraphicsItemGroup, Pen, Brush, Color
 from .song import Song
 from .notes_item import NotesItem
+from .effects_item import EffectsItem
 
 # Scene units per second at zoom=1. Used to convert between time and scene coordinates.
 _PIXELS_PER_SECOND = 6
@@ -32,6 +33,9 @@ class Waterfall(QtWidgets.QGraphicsWidget):
         self.play_line_item = QtWidgets.QGraphicsLineItem(0, 0, 88, 0, self)
         self.play_line_item.setPen(play_line_pen)
         self.play_line_item.setZValue(10)
+
+        self.effects = EffectsItem(self)
+        self.effects.setZValue(5)
 
         # limit the update rate to 60 fps
         self.update_timer = QtCore.QTimer()
@@ -111,5 +115,6 @@ class Waterfall(QtWidgets.QGraphicsWidget):
 
     def resizeEvent(self, event):
         self.update_transform()
+        self.effects.set_size(self.geometry().width(), self.geometry().height())
 
 

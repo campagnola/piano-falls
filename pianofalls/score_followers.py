@@ -53,7 +53,8 @@ The two trackers differ only in how they decode the model:
 
 import numpy as np
 
-from .follow_tracker import FollowTrackerBase, TrackerParam
+from .follow_tracker import FollowTrackerBase
+from .params import Param
 
 
 # Relative timing likelihood floor for playing faster than expected, so that a
@@ -66,10 +67,10 @@ SLIP_SEMITONES = 2
 
 
 def score_model_parameters(prefix):
-    """``TrackerParam`` list for the ``ScoreModel`` options, under config keys ``<prefix>_<name>``."""
+    """``Param`` list for the ``ScoreModel`` options, under config keys ``<prefix>_<name>``."""
     def param(name, label, minimum, maximum, step, decimals, tooltip):
-        return TrackerParam(name, f'{prefix}_{name}', label, minimum, maximum, step,
-                            decimals=decimals, tooltip=tooltip)
+        return Param(name, f'{prefix}_{name}', label, minimum, maximum, step,
+                     decimals=decimals, tooltip=tooltip)
     return [
         param('chord_merge', 'Chord merge (s)', 0.0, 0.5, 0.01, 3,
               'Score notes whose onsets are this close are one event (a chord).'),
@@ -331,8 +332,8 @@ class AlignTracker(_ScoreModelTracker):
     """Windowed re-alignment (Viterbi) estimate of the player's position; see module docstring."""
 
     estimator_parameters = score_model_parameters('align') + [
-        TrackerParam('history', 'align_history', 'History (presses)', 2, 200, 1, decimals=0, kind=int,
-                     tooltip='How many recent presses are re-aligned on every press.'),
+        Param('history', 'align_history', 'History (presses)', 2, 200, 1, decimals=0, kind=int,
+              tooltip='How many recent presses are re-aligned on every press.'),
     ]
 
     def __init__(self, notes, *, history=16, **kwargs):

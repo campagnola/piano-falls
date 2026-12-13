@@ -79,6 +79,7 @@ class MainWindow(QtWidgets.QWidget):
         self.ctrl_panel.follow_patience_changed.connect(self.scroller.set_follow_patience)
         self.ctrl_panel.mode_params_changed.connect(self.scroller.reload_mode_parameters)
         self.ctrl_panel.recording_toggled.connect(self.scroller.set_recording)
+        self.ctrl_panel.effects_changed.connect(self.view.waterfall.effects.reload)
         self.scroller.recording_changed.connect(self.ctrl_panel.set_recording)
         self.scroller.recording_saved.connect(self.ctrl_panel.on_recording_saved)
         self.song_info_panel.speed_changed.connect(self.scroller.set_scroll_speed)

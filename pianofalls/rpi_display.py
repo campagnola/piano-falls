@@ -1,11 +1,13 @@
 import socket, threading, time, atexit, collections, math, statistics, struct
-import numba
 import numpy as np
 import pyqtgraph as pg
 from .qt import QtGui, QtCore
 from .config import config
 from .keyboard import Keyboard
 from .song import Note, Barline
+from .pixel_draw import draw_interpolated_line, draw_interpolated_box
+from .effects.base import Canvas
+from .effects.layer import EffectLayer
 
 
 def interpolate_frames(frame1, frame2, s, gamma=0.5):
@@ -13,46 +15,6 @@ def interpolate_frames(frame1, frame2, s, gamma=0.5):
     When s=0, the output is frame1; when s=1, the output is frame2"""
     interp = frame1 * (1 - s)**gamma + frame2 * s**gamma
     return np.clip(interp, 0, 255).astype('uint8')
-
-
-@numba.jit(nopython=True, cache=True)
-def draw_interpolated_line(frame, row, col1, col2, color, gamma=0.5):
-    irow = int(row)
-    row_fraction = row % 1
-    if 0 <= irow < frame.shape[0]:
-        frame[irow, col1:col2] = np.clip(frame[irow, col1:col2].astype('int16') + color * (1 - row_fraction)**gamma, 0, 255).astype('uint8')
-    if 0 <= irow + 1 < frame.shape[0]:
-        frame[irow+1, col1:col2] = np.clip(frame[irow+1, col1:col2].astype('int16') + color * row_fraction**gamma, 0, 255).astype('uint8')
-    return (irow, irow+1), (1-row_fraction, row_fraction)
-
-
-@numba.jit(nopython=True, cache=True)
-def draw_interpolated_box(frame, y1, y2, col1, col2, colors, gamma=0.5):
-    """
-    Row1 and row2 are floats representing the top and bottom of the box to draw.
-    Example: 
-    row1 = 1.3, row2 = 3.7
-    [ 0 | 1 | 2 | 3 | 4 | 5 ]
-         ^y1       ^y2
-        ^start_row  ^end_row 
-    """
-    for row in range(int(y1), int(y2)+1):
-        if row < 0 or row >= frame.shape[0]:
-            continue
-        draw_amount = 1
-        if row <= y1:
-            draw_amount -= y1 - row
-        if y2 < row + 1:
-            draw_amount -= (row + 1) - y2
-        if draw_amount <= 0:
-            continue
-        frac_across = max(0.0, min(1.0, (row - y1) / (y2 - y1)))
-        color = colors[0] * (1 - frac_across) + colors[1] * frac_across
-        draw_row = frame[row, col1:col2]
-        applied_color = (color * draw_amount**gamma)
-        for i in range(draw_row.shape[0]):
-            for j in range(draw_row.shape[1]):
-                draw_row[i, j] = min(255, max(0, draw_row[i, j] + applied_color[j]))
 
 
 class FrameSender:
@@ -166,6 +128,10 @@ class RPiRenderer:
         self.play_line_seconds = 0.0
         self.sender = sender
         self.need_update = True  # Start dirty to render initial frame
+        rows, cols = config['rpi_display']['resolution']
+        first_col, last_col = config['rpi_display']['bounds']
+        self.canvas = Canvas(rows, cols, first_col, (last_col - first_col) / 88)
+        self.effect_layer = EffectLayer(self.canvas)
         self.stop = False
 
         # Connect to display model signals
@@ -175,6 +141,12 @@ class RPiRenderer:
         self.render_thread = threading.Thread(target=self.render_loop, daemon=True)
         self.render_thread.start()
         atexit.register(self.close)
+
+    def connect_midi_input(self, midi_input):
+        midi_input.message.connect(self.on_midi_message)
+
+    def on_midi_message(self, midi_input, msg):
+        self.effect_layer.midi_message(msg)
 
     def update(self):
         """Mark that the display needs updating."""
@@ -196,15 +168,14 @@ class RPiRenderer:
         return (start, start + 3 / self.zoom)
 
     def render_frame(self, time_range):
-        rows, cols = config['rpi_display']['resolution']
-        first_col, last_col = config['rpi_display']['bounds']
-        used_cols = last_col - first_col
+        rows, cols = self.canvas.rows, self.canvas.cols
+        first_col = self.canvas.left
         frame = np.zeros((rows, cols, 3), dtype='uint8')
 
         display_events = self.display_model.get_visible_events(time_range)
 
         row_scale = rows / (time_range[1] - time_range[0])  # pixels per second
-        col_scale = used_cols / 88  # pixels per white key
+        col_scale = self.canvas.scale  # pixels per keyboard unit
 
         # how many pixels have we moved to account for start of time range (float)
         y_pixel_offset = time_range[0] * row_scale
@@ -256,15 +227,18 @@ class RPiRenderer:
             # scroller has (nearly) reached that time, so time_at() barely extrapolates, and
             # consecutive frames still step by exactly one refresh period.
             lag = self.sender.max_queued * self.sender.refresh_period()
-            song_time = self.scroller.time_at(self.sender.next_display_time() - lag)
+            display_time = self.sender.next_display_time()
+            song_time = self.scroller.time_at(display_time - lag)
             time_range = self.time_range_at(song_time)
-            # Only render and send if something changed
-            if time_range == sent_range and not self.need_update:
+            # Only render and send if something changed; effects change every frame
+            if time_range == sent_range and not self.need_update and not self.effect_layer.active:
                 time.sleep(0.005)
                 continue
             self.need_update = False
             sent_range = time_range
-            self.sender.send_frame(self.render_frame(time_range))
+            frame = self.render_frame(time_range)
+            self.effect_layer.draw(frame, display_time)
+            self.sender.send_frame(frame)
 
     def close(self):
         self.stop = True

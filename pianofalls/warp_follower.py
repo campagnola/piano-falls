@@ -52,7 +52,8 @@ import math
 
 import numpy as np
 
-from .follow_tracker import FollowTrackerBase, TrackerParam
+from .follow_tracker import FollowTrackerBase
+from .params import Param
 
 
 # Hypotheses this many nats below the best are dropped.
@@ -88,31 +89,31 @@ class WarpTracker(FollowTrackerBase):
     """Time-warp estimate of the player's position and tempo; see module docstring."""
 
     estimator_parameters = [
-        TrackerParam('onset_sigma', 'warp_onset_sigma', 'Onset noise (s)', 0.005, 0.5, 0.005, 3,
-                     tooltip='Std. dev. of a note\'s real onset around its warped time '
-                             '(chord asynchrony, rolled chords).'),
-        TrackerParam('rubato', 'warp_rubato', 'Rubato (s/sqrt s)', 0.0, 1.0, 0.01, 3,
-                     tooltip='Timing drift per square-root score second, independent of tempo.'),
-        TrackerParam('tempo_drift', 'warp_tempo_drift', 'Tempo drift (/sqrt s)', 0.0, 2.0, 0.01, 3,
-                     tooltip='Fractional tempo change per square-root score second.'),
-        TrackerParam('p_late', 'warp_p_late', 'P(late)', 0.001, 0.9, 0.01, 3,
-                     tooltip='Chance a press comes late after a hesitation (keeps the tempo).'),
-        TrackerParam('late_scale', 'warp_late_scale', 'Late scale (s)', 0.01, 10.0, 0.1, 2,
-                     tooltip='Typical hesitation length; lateness density is scale/(scale+late)^2.'),
-        TrackerParam('p_miss', 'warp_p_miss', 'P(miss)', 0.001, 0.99, 0.01, 3,
-                     tooltip='Chance of passing each score note without playing it.'),
-        TrackerParam('p_extra', 'warp_p_extra', 'P(extra note)', 0.0001, 0.5, 0.005, 4,
-                     tooltip='Chance a press is a wrong or extra note that does not move the position.'),
-        TrackerParam('p_jump', 'warp_p_jump', 'P(jump)', 0.0, 0.1, 0.0001, 5,
-                     tooltip='Chance a press jumps to any note of its pitch within the jump range.'),
-        TrackerParam('jump_seconds', 'warp_jump_seconds', 'Jump range (s)', 0.5, 60.0, 0.5, 1,
-                     tooltip='Score seconds ahead searched for the next match (the next unplayed '
-                             'note is always reachable).'),
-        TrackerParam('order_window', 'warp_order_window', 'Order window (s)', 0.0, 2.0, 0.01, 3,
-                     tooltip='Score seconds behind a match where notes can still be matched out of '
-                             'order (a search bound, not a grouping rule).'),
-        TrackerParam('beam', 'warp_beam', 'Beam size', 1, 1000, 8, decimals=0, kind=int,
-                     tooltip='Number of alignment hypotheses kept.'),
+        Param('onset_sigma', 'warp_onset_sigma', 'Onset noise (s)', 0.005, 0.5, 0.005, 3,
+              tooltip='Std. dev. of a note\'s real onset around its warped time '
+                      '(chord asynchrony, rolled chords).'),
+        Param('rubato', 'warp_rubato', 'Rubato (s/sqrt s)', 0.0, 1.0, 0.01, 3,
+              tooltip='Timing drift per square-root score second, independent of tempo.'),
+        Param('tempo_drift', 'warp_tempo_drift', 'Tempo drift (/sqrt s)', 0.0, 2.0, 0.01, 3,
+              tooltip='Fractional tempo change per square-root score second.'),
+        Param('p_late', 'warp_p_late', 'P(late)', 0.001, 0.9, 0.01, 3,
+              tooltip='Chance a press comes late after a hesitation (keeps the tempo).'),
+        Param('late_scale', 'warp_late_scale', 'Late scale (s)', 0.01, 10.0, 0.1, 2,
+              tooltip='Typical hesitation length; lateness density is scale/(scale+late)^2.'),
+        Param('p_miss', 'warp_p_miss', 'P(miss)', 0.001, 0.99, 0.01, 3,
+              tooltip='Chance of passing each score note without playing it.'),
+        Param('p_extra', 'warp_p_extra', 'P(extra note)', 0.0001, 0.5, 0.005, 4,
+              tooltip='Chance a press is a wrong or extra note that does not move the position.'),
+        Param('p_jump', 'warp_p_jump', 'P(jump)', 0.0, 0.1, 0.0001, 5,
+              tooltip='Chance a press jumps to any note of its pitch within the jump range.'),
+        Param('jump_seconds', 'warp_jump_seconds', 'Jump range (s)', 0.5, 60.0, 0.5, 1,
+              tooltip='Score seconds ahead searched for the next match (the next unplayed '
+                      'note is always reachable).'),
+        Param('order_window', 'warp_order_window', 'Order window (s)', 0.0, 2.0, 0.01, 3,
+              tooltip='Score seconds behind a match where notes can still be matched out of '
+                      'order (a search bound, not a grouping rule).'),
+        Param('beam', 'warp_beam', 'Beam size', 1, 1000, 8, decimals=0, kind=int,
+              tooltip='Number of alignment hypotheses kept.'),
     ]
 
     def __init__(self, notes, *, onset_sigma=0.03, rubato=0.05, tempo_drift=0.1, p_late=0.1,

@@ -308,7 +308,7 @@ class TimeScroller(QtCore.QObject):
 class ScrollMode:
     @classmethod
     def parameter_groups(cls):
-        """Tunable parameters as ``[(group title, [TrackerParam, ...]), ...]``.
+        """Tunable parameters as ``[(group title, [Param, ...]), ...]``.
 
         Most modes have none; the Follow modes expose their tracker's.
         """

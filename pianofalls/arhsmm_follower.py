@@ -122,7 +122,8 @@ from collections import deque
 
 import numpy as np
 
-from .follow_tracker import FollowTrackerBase, TrackerParam
+from .follow_tracker import FollowTrackerBase
+from .params import Param
 
 
 # Event-level transition probabilities a_delta for delta = j - i, -17..6
@@ -281,22 +282,22 @@ class ARHSMMTracker(FollowTrackerBase):
     """Online-Viterbi ARHSMM estimate of the player's position; see module docstring."""
 
     estimator_parameters = [
-        TrackerParam('chord_merge', 'arhsmm_chord_merge', 'Chord merge (s)', 0.0, 0.5, 0.005, decimals=3,
-                     tooltip="Score notes this close to an event's first onset belong to that event."),
-        TrackerParam('duration_sigma', 'arhsmm_duration_sigma', 'Notes-per-event sd', 0.1, 10.0, 0.1,
-                     tooltip='Spread of the number of notes played per event, d_i(s).'),
-        TrackerParam('ioi1_weight', 'arhsmm_ioi1_weight', 'IOI1 weight', 0.0, 1.0, 0.05,
-                     tooltip='Weight of the event-to-event interval vs. the note-to-note interval.'),
-        TrackerParam('ioi_width', 'arhsmm_ioi_width', 'IOI width (s)', 0.01, 5.0, 0.05,
-                     tooltip='Cauchy width of the predicted interval to the next event.'),
-        TrackerParam('log_skip', 'arhsmm_log_skip', 'log P(large skip)', -60.0, -1.0, 1.0, decimals=1,
-                     tooltip='Log of the total probability of a repeat/skip outside the band.'),
-        TrackerParam('band_back', 'arhsmm_band_back', 'Band back (events)', 0, 17, 1, decimals=0, kind=int,
-                     tooltip='Backward event steps scored from the transition table (D1).'),
-        TrackerParam('band_forward', 'arhsmm_band_forward', 'Band forward (events)', 1, 6, 1, decimals=0,
-                     kind=int, tooltip='Forward event steps scored from the transition table (D2).'),
-        TrackerParam('quarter_seconds', 'arhsmm_quarter_seconds', 'Quarter note (s)', 0.05, 5.0, 0.05,
-                     tooltip='Song seconds per quarter note, scaling the tempo drift model.'),
+        Param('chord_merge', 'arhsmm_chord_merge', 'Chord merge (s)', 0.0, 0.5, 0.005, decimals=3,
+              tooltip="Score notes this close to an event's first onset belong to that event."),
+        Param('duration_sigma', 'arhsmm_duration_sigma', 'Notes-per-event sd', 0.1, 10.0, 0.1,
+              tooltip='Spread of the number of notes played per event, d_i(s).'),
+        Param('ioi1_weight', 'arhsmm_ioi1_weight', 'IOI1 weight', 0.0, 1.0, 0.05,
+              tooltip='Weight of the event-to-event interval vs. the note-to-note interval.'),
+        Param('ioi_width', 'arhsmm_ioi_width', 'IOI width (s)', 0.01, 5.0, 0.05,
+              tooltip='Cauchy width of the predicted interval to the next event.'),
+        Param('log_skip', 'arhsmm_log_skip', 'log P(large skip)', -60.0, -1.0, 1.0, decimals=1,
+              tooltip='Log of the total probability of a repeat/skip outside the band.'),
+        Param('band_back', 'arhsmm_band_back', 'Band back (events)', 0, 17, 1, decimals=0, kind=int,
+              tooltip='Backward event steps scored from the transition table (D1).'),
+        Param('band_forward', 'arhsmm_band_forward', 'Band forward (events)', 1, 6, 1, decimals=0,
+              kind=int, tooltip='Forward event steps scored from the transition table (D2).'),
+        Param('quarter_seconds', 'arhsmm_quarter_seconds', 'Quarter note (s)', 0.05, 5.0, 0.05,
+              tooltip='Song seconds per quarter note, scaling the tempo drift model.'),
     ]
 
     def __init__(self, notes, *, chord_merge=0.05, duration_sigma=1.0, ioi1_weight=0.5,

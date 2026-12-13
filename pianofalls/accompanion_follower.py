@@ -151,7 +151,8 @@ import numpy as np
 from scipy import sparse
 from scipy.stats import gumbel_l
 
-from .follow_tracker import FollowTrackerBase, TrackerParam
+from .follow_tracker import FollowTrackerBase
+from .params import Param
 
 
 # Pitch profile added around each chord pitch, and the floor added to every
@@ -284,20 +285,20 @@ class ACCompanionTracker(FollowTrackerBase):
     """The ACCompanion's HMM + Kalman tempo score follower; see module docstring."""
 
     estimator_parameters = [
-        TrackerParam('window', 'accomp_window', 'Window (s)', 0.0, 0.2, 0.005, decimals=3,
-                     tooltip='Presses this close to the first press of a window are one observation.'),
-        TrackerParam('chord_merge', 'accomp_chord_merge', 'Chord merge (s)', 0.0, 0.5, 0.01, decimals=3,
-                     tooltip='Score onsets this close to a chord\'s first onset are one chord.'),
-        TrackerParam('transition_scale', 'accomp_transition_scale', 'Transition scale', 0.05, 5.0, 0.05,
-                     tooltip='Spread of the Gumbel transition distribution, in states.'),
-        TrackerParam('ioi_precision', 'accomp_ioi_precision', 'IOI precision', 0.01, 100.0, 0.5,
-                     tooltip='Precision (1/s^2) of the inter-onset-interval Gaussian.'),
-        TrackerParam('trans_var', 'accomp_trans_var', 'Tempo transition var', 0.0, 1.0, 0.005, decimals=4,
-                     tooltip='Kalman tempo model: variance of beat-period changes per update.'),
-        TrackerParam('obs_var', 'accomp_obs_var', 'Tempo observation var', 0.0001, 1.0, 0.005, decimals=4,
-                     tooltip='Kalman tempo model: variance (s^2) of observed inter-onset intervals.'),
-        TrackerParam('init_var', 'accomp_init_var', 'Tempo initial var', 0.0, 10.0, 0.1,
-                     tooltip='Kalman tempo model: initial beat-period variance.'),
+        Param('window', 'accomp_window', 'Window (s)', 0.0, 0.2, 0.005, decimals=3,
+              tooltip='Presses this close to the first press of a window are one observation.'),
+        Param('chord_merge', 'accomp_chord_merge', 'Chord merge (s)', 0.0, 0.5, 0.01, decimals=3,
+              tooltip='Score onsets this close to a chord\'s first onset are one chord.'),
+        Param('transition_scale', 'accomp_transition_scale', 'Transition scale', 0.05, 5.0, 0.05,
+              tooltip='Spread of the Gumbel transition distribution, in states.'),
+        Param('ioi_precision', 'accomp_ioi_precision', 'IOI precision', 0.01, 100.0, 0.5,
+              tooltip='Precision (1/s^2) of the inter-onset-interval Gaussian.'),
+        Param('trans_var', 'accomp_trans_var', 'Tempo transition var', 0.0, 1.0, 0.005, decimals=4,
+              tooltip='Kalman tempo model: variance of beat-period changes per update.'),
+        Param('obs_var', 'accomp_obs_var', 'Tempo observation var', 0.0001, 1.0, 0.005, decimals=4,
+              tooltip='Kalman tempo model: variance (s^2) of observed inter-onset intervals.'),
+        Param('init_var', 'accomp_init_var', 'Tempo initial var', 0.0, 10.0, 0.1,
+              tooltip='Kalman tempo model: initial beat-period variance.'),
     ]
 
     def __init__(self, notes, *, window=0.01, chord_merge=0.05, transition_scale=0.5,

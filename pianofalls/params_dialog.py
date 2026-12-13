@@ -2,12 +2,12 @@ from .qt import QtWidgets, QtCore
 from .config import config, default_config
 
 
-class ModeParamsDialog(QtWidgets.QDialog):
-    """Non-modal editor for a scroll mode's tunable parameters.
+class ParamsDialog(QtWidgets.QDialog):
+    """Non-modal editor for tunable parameters.
 
-    Built from the mode's ``parameter_groups()`` (lists of ``TrackerParam``).
-    Every edit is written straight to config and announced with
-    ``params_changed`` so the running mode can reload them.
+    Built from ``[(group title, [Param, ...]), ...]``. Every edit is written
+    straight to config and announced with ``params_changed`` so their users
+    can reload them.
     """
     params_changed = QtCore.Signal()
 

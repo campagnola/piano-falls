@@ -30,11 +30,13 @@ class RisingNotes(Effect):
         self.held = {}  # key -> its note in self.notes
 
     def key_down(self, key, velocity, t):
+        super().key_down(key, velocity, t)
         note = [key, velocity, t, np.inf]
         self.notes.append(note)
         self.held[key] = note
 
     def key_up(self, key, t):
+        super().key_up(key, t)
         note = self.held.pop(key, None)
         if note is not None:
             note[3] = t

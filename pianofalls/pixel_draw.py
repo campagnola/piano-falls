@@ -42,3 +42,13 @@ def draw_interpolated_box(frame, y1, y2, col1, col2, colors, gamma=0.5):
         for i in range(draw_row.shape[0]):
             for j in range(draw_row.shape[1]):
                 draw_row[i, j] = min(255, max(0, draw_row[i, j] + applied_color[j]))
+
+
+@numba.jit(nopython=True, cache=True)
+def add_image(frame, image):
+    """Add an RGB image of the frame's shape to it."""
+    rows, cols, channels = frame.shape
+    for i in range(rows):
+        for j in range(cols):
+            for c in range(channels):
+                frame[i, j, c] = min(255, frame[i, j, c] + max(0, image[i, j, c]))

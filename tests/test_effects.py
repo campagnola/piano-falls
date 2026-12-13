@@ -53,6 +53,13 @@ def draw(layer, t):
     return frame
 
 
+def play(layer, start, stop, fps=60):
+    """Draw frames from time start to stop, as a display does; return the last."""
+    for t in np.arange(start, stop, 1 / fps):
+        frame = draw(layer, t)
+    return frame
+
+
 def lit_columns(frame):
     return np.flatnonzero(frame.max(axis=(0, 2)) > 0)
 
@@ -118,6 +125,47 @@ def test_rising_note_grows_while_held_then_floats_up():
     assert lit_rows(later)[-1] < lit_rows(rising)[-1]  # still rising
 
     assert draw(layer, released + 10).max() == 0  # gone off the top
+
+
+def test_fire_rises_above_the_pressed_key_then_dies_down():
+    layer = make_layer('fire')
+    t = press(layer)
+    frame = play(layer, t, t + 0.5)
+
+    assert lit_rows(frame)[-1] == CANVAS.rows - 1  # burning at the keyboard
+    assert lit_rows(frame)[0] < CANVAS.rows // 2  # flames reach halfway up
+    left, right = CANVAS.key_columns(MIDDLE_C_KEY)
+    assert np.all(abs(lit_columns(frame) - (left + right) / 2) < CANVAS.cols / 4)
+
+    released = release(layer, at=t + 0.5)
+    assert play(layer, t + 0.5, released + 5).max() == 0
+
+
+def test_ripple_spreads_out_from_the_key():
+    layer = make_layer('ripple')
+    t = press(layer)
+    early = play(layer, t, t + 0.3)
+    later = play(layer, t + 0.3, t + 0.6)
+
+    left, right = CANVAS.key_columns(MIDDLE_C_KEY)
+    for frame in (early, later):
+        columns = lit_columns(frame)
+        assert columns.min() < left and columns.max() > right  # centred on the key
+    assert np.ptp(lit_columns(later)) > np.ptp(lit_columns(early))
+    assert lit_rows(later)[0] < lit_rows(early)[0]
+
+    assert play(layer, t + 0.6, t + 10).max() == 0  # a drop's waves die out
+
+
+def test_sustained_ripple_keeps_waving_while_held():
+    def light_near_key_after(seconds, sustain):
+        layer = make_layer('ripple', effect_ripple_sustain=sustain)
+        t = press(layer)
+        frame = play(layer, t, t + seconds)
+        left, right = CANVAS.key_columns(MIDDLE_C_KEY)
+        return frame[-20:, int(left) - 20:int(right) + 20].sum()
+
+    assert light_near_key_after(3, sustain=1.0) > 10 * light_near_key_after(3, sustain=0.0)
 
 
 def test_enabled_effects_add_their_light():

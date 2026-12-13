@@ -3,16 +3,20 @@
 Each display draws the enabled effects with its own EffectLayer (layer.py), sized to
 its own frames.
 """
-from . import glow, rising_notes
+from . import fire, glow, ripple, rising_notes
 
 # Effect id (as stored in config['effects_enabled']) -> class, in menu order
 EFFECTS = {
     'glow': glow.Glow,
+    'ripple': ripple.Ripple,
+    'fire': fire.Fire,
     'rising_notes': rising_notes.RisingNotes,
 }
 
 DEFAULT_CONFIG = {
     'effects_enabled': [],  # ids of the effects shown
     **glow.DEFAULT_CONFIG,
+    **ripple.DEFAULT_CONFIG,
+    **fire.DEFAULT_CONFIG,
     **rising_notes.DEFAULT_CONFIG,
 }

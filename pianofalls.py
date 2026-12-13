@@ -70,7 +70,7 @@ if __name__ == '__main__':
 
     if config['rpi_display'] is not None:
         rpi = config['rpi_display']
-        sender = FrameSender(rpi['ip_address'], rpi['port'], udp=rpi.get('udp', False))
+        sender = FrameSender(rpi['ip_address'], rpi['port'])
         renderer = RPiRenderer(w, sender)
         w.song_info_panel.zoom_changed.connect(renderer.set_zoom)
         w.ctrl_panel.play_line_changed.connect(renderer.set_play_line)

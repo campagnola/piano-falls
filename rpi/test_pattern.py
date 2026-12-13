@@ -40,6 +40,7 @@ for x in range(COLS):
             set_px(base, x, y, (LEVEL, LEVEL, LEVEL))
 
 sock = socket.create_connection((args.host, args.port))
+replies = sock.makefile('rb')
 frame_time = 1 / args.fps
 x = 0
 while True:
@@ -48,5 +49,6 @@ while True:
     for y in range(ROWS):
         set_px(frame, x, y, (255, 255, 255))
     sock.sendall(frame)
+    replies.read(8)  # the time the frame was shown; reading it keeps replies from piling up
     x = (x + 4) % COLS
     time.sleep(max(0.0, frame_time - (time.perf_counter() - start)))

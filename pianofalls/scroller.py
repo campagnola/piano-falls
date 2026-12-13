@@ -1,3 +1,4 @@
+import collections
 import queue
 import threading, math, time, random
 from .qt import QtCore
@@ -19,6 +20,8 @@ class TimeScroller(QtCore.QObject):
     def __init__(self, display_model):
         super().__init__()
         self.current_time = 0.0
+        # (time.perf_counter(), current_time) at each recent update, read by time_at()
+        self.time_history = collections.deque(maxlen=64)
         self.display_model = display_model
 
         self.song = None
@@ -106,12 +109,28 @@ class TimeScroller(QtCore.QObject):
     def _jump_to_time(self, time):
         """Move the display and the scroll mode to ``time`` (user seeks and loop wraps)."""
         self.current_time = time
+        self.time_history.clear()  # time_at() must not interpolate across the jump
         self.target_time = time
         self.scroll_mode.set_time(time)
 
     def set_target_time(self, time):
         self.target_time = time
         self.scroll_mode.set_time(time)
+
+    def time_at(self, t):
+        """Song time at ``time.perf_counter()`` time ``t``.
+
+        Interpolated between recent updates, extrapolated from the last two after the
+        latest, and clamped to the oldest before that.
+        """
+        history = list(self.time_history)  # the scroll thread appends concurrently
+        if not history:
+            return self.current_time
+        # Consecutive pairs of updates, newest first
+        for (t0, time0), (t1, time1) in zip(history[-2::-1], history[:0:-1]):
+            if t >= t0:
+                return time0 + (time1 - time0) * (t - t0) / (t1 - t0)
+        return history[0][1]
 
     def scroll_by(self, delta):
         self.set_time(self.target_time + delta)
@@ -267,6 +286,7 @@ class TimeScroller(QtCore.QObject):
                 self.current_time += (self.target_time - self.current_time) * math.exp(-dt / self.scroll_tau)
             else:
                 self.current_time = self.target_time
+            self.time_history.append((now, self.current_time))
             self.current_time_changed.emit(self.current_time)
             recorder = self.recorder
             if recorder is not None:

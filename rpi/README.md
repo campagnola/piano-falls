@@ -7,10 +7,15 @@ host PC, draws every frame (`pianofalls/rpi_display.py`), and streams raw RGB fr
 the Pi over a direct Ethernet cable.
 
 ```
-host PC (pianofalls.py)                      Raspberry Pi 4
-  RPiRenderer ──► FrameSender ── TCP:1337 ──►  net_stream ──stdin──► ledcat ──► Bonnet ──► 8 panels
-  10.10.10.2      512×64×3 bytes per frame      10.10.10.10            (rpi-rgb-led-matrix)
+host PC (pianofalls.py)                          Raspberry Pi 4
+  RPiRenderer ──► FrameSender ── frames ───────►  frame_server ──► Bonnet ──► 8 panels
+  10.10.10.2                 ◄── time shown ───   10.10.10.10     (rpi-rgb-led-matrix)
+                TCP:1337, 512×64×3 bytes per frame
 ```
+
+`frame_server` puts each frame on the panels for exactly one refresh, then tells Piano Falls
+when it did. Piano Falls uses these replies to pace its rendering to the panels' refresh rate
+and to keep a frame always waiting on the Pi; see [Frame delivery](#frame-delivery).
 
 ## Files in this folder
 
@@ -18,7 +23,7 @@ host PC (pianofalls.py)                      Raspberry Pi 4
 |---|---|---|
 | `start_piano_server.sh` | `~/start_piano_server.sh` | Runs the display server with the tuned panel settings (each flag is explained in the script) |
 | `piano-display@.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
-| `net_stream` | `~/matrix/rpi-rgb-led-matrix/examples-api-use/` | Listens on TCP/UDP and pipes the frames into `ledcat` |
+| `frame_server.cc` | built as `~/frame_server` | The display server: receives frames over TCP and shows each for one panel refresh |
 | `test_pattern.py` | anywhere | Streams a test pattern covering all 8 panels to the display server |
 | `hardware/` | — | 3D-printable frame: Blender model, STL exports, ChiTuBox print file, render |
 
@@ -185,21 +190,20 @@ That commit adds the `--led-slowdown-data` and `--led-slowdown-clock` flags (see
 [What the refresh rate depends on](#what-the-refresh-rate-depends-on)); use it until those
 flags are available upstream
 ([hzeller/rpi-rgb-led-matrix#1922](https://github.com/hzeller/rpi-rgb-led-matrix/pull/1922)).
-Its `ledcat` example draws the frames. Copy this `rpi/` folder to the Pi
-first (for example with `scp -r rpi <user>@<pi-hostname>:`), then:
+Copy this `rpi/` folder to the Pi first (for example with
+`scp -r rpi <user>@<pi-hostname>:`), then build the library and the display server:
 
 ```bash
 mkdir -p ~/matrix && cd ~/matrix
 git clone -b split-slowdown https://github.com/campagnola/rpi-rgb-led-matrix
 cd rpi-rgb-led-matrix
 git checkout 9224fd53f720008d87aeb34905069d2403655a6d
-cp ~/rpi/net_stream examples-api-use/
-make -C examples-api-use ledcat        # also builds lib/librgbmatrix
+make -C lib
+g++ -O3 -Wall -Iinclude ~/rpi/frame_server.cc -o ~/frame_server -Llib -lrgbmatrix -lrt -lm -lpthread
 cp ~/rpi/start_piano_server.sh ~/
 ```
 
-`net_stream` uses only the Python standard library. If you use a different library
-version, re-check the slowdown flags with the test pattern (step 6): what a given value
+If you use a different library version, re-check the slowdown flags with the test pattern (step 6): what a given value
 means changes between versions.
 
 ### 5. Start the server at boot
@@ -234,7 +238,7 @@ checkerboard band, and a white line sweeping from end to end.
    up on its own if it crashes.
 2. On the host, enable the display in `~/.pianofalls/config.json`:
    ```json
-   "rpi_display": {"ip_address": "10.10.10.10", "port": 1337, "udp": false,
+   "rpi_display": {"ip_address": "10.10.10.10", "port": 1337,
                    "resolution": [64, 512], "bounds": [10, 501]}
    ```
    `resolution` is `[rows, columns]`. `bounds` are the first and last pixel columns that
@@ -273,15 +277,39 @@ With everything in place, the panels refresh at about 68 Hz, measured with
 | `isolcpus=3` | `/boot/firmware/cmdline.txt` | The library pins its refresh thread to core 3; this keeps everything else off that core |
 | Background timers and services disabled | setup step 2 | They cause periodic glitches |
 
-**Frame delivery** (new images from the host, at most 60 per second):
+### Frame delivery
+
+For smooth motion, every panel refresh should show a new frame, and each frame should be
+drawn for the moment it appears. A frame that misses its refresh leaves the previous one
+on the panels twice (a stutter), and frames that arrive faster than the refresh pile up or
+get dropped. So the panels' refresh paces the whole pipeline:
+
+1. `frame_server` copies each received frame into an off-screen buffer and swaps it in when
+   the refresh in progress ends (`SwapOnVSync`). It then replies with the time of the swap
+   (8 bytes: int64 nanoseconds, the Pi's `CLOCK_MONOTONIC`) and reads the next frame.
+2. Piano Falls (`FrameSender` in `pianofalls/rpi_display.py`) keeps at most
+   `FrameSender.max_queued` = 2 frames sent but not yet shown. Each reply frees a slot,
+   and the next frame is rendered at once, so one frame always waits on the Pi while the
+   next is on its way. That leaves about two refresh periods to render and send each
+   frame.
+3. From the replies it measures the refresh period and the offset between the two clocks,
+   and predicts when the next frame will be shown. It draws the song as it was
+   `max_queued` refreshes before that moment (`TimeScroller.time_at()`), so consecutive
+   frames advance by exactly one refresh period of song time. The panels show the song
+   about 30 ms late.
+
+Measured with the Moonlight Sonata 3rd movement in tempo mode for 3 minutes: 11,700
+frames at 65.2 Hz, each shown for exactly one refresh, and each advancing the song by
+15.33 ms ± 0.02 ms. Rendering a frame takes 0.7 ms (median), 4 ms (99th percentile).
 
 | What | Where | Why |
 |---|---|---|
-| Render only when something changed, send only the newest frame | `pianofalls/rpi_display.py` | No work when idle, and slow sends never build up a backlog |
+| Frames paced by the replies, as above | `pianofalls/rpi_display.py`, `frame_server.cc` | One new frame per refresh, none dropped or repeated |
+| Double buffering with `SwapOnVSync` | `frame_server.cc` | A frame never changes while the panels are drawing it (no tearing) |
+| Render only when something changed | `pianofalls/rpi_display.py` | No work when idle |
+| `TCP_NODELAY` at both ends | `pianofalls/rpi_display.py`, `frame_server.cc` | The end of a frame, and each reply, go out at once instead of waiting for acknowledgements |
 | Direct Ethernet link, TCP | setup step 3 | Low and predictable latency |
 | EEE off on `eth0` | `/etc/rc.local` | The adapter's power saving drops packets, and TCP stalls to resend them |
-| Flush after every write, queue of at most 2 chunks | `net_stream` | Frames reach `ledcat` right away, and a slow display can't build up latency |
-| 60 frames/s cap | upstream `ledcat` | Limits how often the image changes; the panel refresh itself is not affected |
 
 `--led-pwm-lsb-nanoseconds` is left at its default of 130 ns. Shorter times raise the
 refresh rate but can cause ghosting. Other settings that were tested and not used:

@@ -17,7 +17,7 @@ default_config = {
     "search_paths": ["~/Downloads"],
     "tags": [],  # List of all available tag names
     "rpi_display": None,
-        # {"ip_address": "10.10.10.10", "port": 1337, "udp": False,
+        # {"ip_address": "10.10.10.10", "port": 1337,
         #  "resolution": [64, 512], "bounds": [10, 501]},
     "autoplay_volume": 80,  # 0-100 percentage
     "autoplay_volume_randomness": 10,  # 0-100 percentage of volume variation

@@ -24,7 +24,7 @@
 #   --led-brightness=70                   Keeps the current draw well within the 10 A supply.
 #   --led-show-refresh                    Prints the refresh rate on every refresh; the
 #                                         service discards stdout.
-exec python3 "$(dirname "$0")/matrix/rpi-rgb-led-matrix/examples-api-use/net_stream" 1337 tcp \
+exec "$(dirname "$0")/frame_server" 1337 \
     --led-gpio-mapping=adafruit-hat-pwm \
     --led-rows=64 --led-cols=64 --led-chain=8 \
     --led-slowdown-gpio=6 --led-slowdown-data=7 --led-slowdown-clock=4 \

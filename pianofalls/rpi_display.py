@@ -1,4 +1,4 @@
-import socket, threading, time, atexit
+import socket, threading, time, atexit, collections, math, statistics, struct
 import numba
 import numpy as np
 import pyqtgraph as pg
@@ -56,115 +56,144 @@ def draw_interpolated_box(frame, y1, y2, col1, col2, colors, gamma=0.5):
 
 
 class FrameSender:
-    def __init__(self, host, port, udp=False):
-        
+    """Streams frames to the display server on the Raspberry Pi (rpi/frame_server.cc).
+
+    The server shows each frame for exactly one panel refresh and replies with the time,
+    on the Pi's clock, at which the frame went on the panels. From these replies the
+    sender knows how many frames are still waiting on the Pi, measures the refresh period,
+    and predicts when the next frame sent will be shown.
+    """
+    # Frames sent but not yet shown. With 2, one frame waits on the Pi for the next refresh
+    # while the one after it is rendered and sent, so each frame has about two refresh
+    # periods to arrive.
+    max_queued = 2
+    # Number of recent replies used to measure the refresh period and the clock offset.
+    history_length = 128
+    # Each reply: when the frame was shown, in nanoseconds of the Pi's CLOCK_MONOTONIC
+    reply_format = struct.Struct('<q')
+
+    def __init__(self, host, port):
         self.host = host
         self.port = port
-        self.udp = udp
+        self.sock = None
+        self.closing = False
+        self.reply_thread = None
+        self.cond = threading.Condition()
+        self.queued = 0  # frames sent and not yet shown
+        self.last_shown = None  # Pi time at which the last frame was shown
+        self.intervals = collections.deque(maxlen=self.history_length)  # between frames shown
+        # Host time minus Pi time, measured as each reply arrives. The smallest value has
+        # the least network and scheduling delay.
+        self.clock_offsets = collections.deque(maxlen=self.history_length)
 
-        self.next_frame = None
-        self.stop = False
+    def connect(self):
+        self.sock = socket.create_connection((self.host, self.port))
+        # Without this, the end of a frame can wait for the server's acknowledgement of the
+        # previous packets (Nagle's algorithm).
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.reply_thread = threading.Thread(target=self._receive_replies, daemon=True)
+        self.reply_thread.start()
 
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
+    def wait_until_ready(self, timeout):
+        """Wait until fewer than max_queued frames are waiting to be shown.
 
-        atexit.register(self.close)
-
-    def run(self):
-        if self.udp:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            # sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, data[0].nbytes + 10)
-        else:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.connect((self.host, self.port))
-
-        last_frame = None
-        while not self.stop:
-            frame = self.next_frame
-            if frame is last_frame:
-                time.sleep(0.003)
-                continue
-            last_frame = frame
-
-            self._send_frame(sock, frame)
-
-        # send a blank frame before closing socket
-        rows, cols = config['rpi_display']['resolution']
-        self._send_frame(sock, np.zeros((rows, cols, 3), dtype='uint8'))
-        time.sleep(0.2)  # why is this necessary? without it, the last frame is not displayed
-
-        sock.close()
+        Returns False if the timeout expired first.
+        """
+        with self.cond:
+            return self.cond.wait_for(lambda: self.queued < self.max_queued, timeout)
 
     def send_frame(self, frame):
-        self.next_frame = frame
+        with self.cond:
+            self.queued += 1
+        self.sock.sendall(frame)
+
+    def refresh_period(self):
+        """Measured panel refresh period in seconds (1/60 until measured)."""
+        with self.cond:
+            if not self.intervals:
+                return 1 / 60
+            # Frames are shown a whole number of refreshes apart; the closest, exactly one.
+            shortest = min(self.intervals)
+            return statistics.median(i for i in self.intervals if i < 1.5 * shortest)
+
+    def next_display_time(self):
+        """Host time (time.perf_counter) at which the next frame sent will be shown."""
+        with self.cond:
+            now = time.perf_counter()
+            if self.last_shown is None:
+                return now
+            last_shown = self.last_shown + min(self.clock_offsets)
+            period = self.refresh_period()
+            # Shown right after the queued frames, or at the next refresh if none are queued.
+            refreshes = max(self.queued + 1, math.floor((now - last_shown) / period) + 1)
+            return last_shown + refreshes * period
+
+    def _receive_replies(self):
+        replies = self.sock.makefile('rb')
+        while reply := replies.read(self.reply_format.size):
+            received = time.perf_counter()
+            shown = self.reply_format.unpack(reply)[0] * 1e-9
+            with self.cond:
+                if self.last_shown is not None:
+                    self.intervals.append(shown - self.last_shown)
+                self.clock_offsets.append(received - shown)
+                self.last_shown = shown
+                self.queued -= 1
+                self.cond.notify_all()
+        if not self.closing:
+            raise ConnectionError("The Raspberry Pi display server closed the connection")
 
     def close(self):
-        self.stop = True
-
-    def _send_frame(self, sock, frame):
-        if self.udp:
-            frame = frame.tobytes()
-            sent = 0
-            max_size = 65507
-            while sent < len(frame):
-                sock.sendto(frame[sent:sent+max_size], (self.host, self.port))
-                sent += max_size
-        else:
-            sock.sendall(frame)
-
-
+        """Blank the display and disconnect. Call only once no more frames are being sent."""
+        if self.sock is None:
+            return  # never connected
+        self.closing = True
+        rows, cols = config['rpi_display']['resolution']
+        self.send_frame(np.zeros((rows, cols, 3), dtype='uint8'))
+        # The server closes its end once it has shown the blank frame.
+        self.sock.shutdown(socket.SHUT_WR)
+        self.reply_thread.join(timeout=1)
+        self.sock.close()
 
 
 class RPiRenderer:
     def __init__(self, mainwindow, sender):
-        self.mainwindow = mainwindow
         self.display_model = mainwindow.display_model
-        self.current_time = 0
+        self.scroller = mainwindow.scroller
         self.zoom = 1
         # Vertical offset of the play line from the bottom, in seconds at zoom=1.
         # Mirrors the same setting used by the Qt Waterfall.
         self.play_line_seconds = 0.0
-        self.time_range = (0, 1)
         self.sender = sender
         self.need_update = True  # Start dirty to render initial frame
+        self.stop = False
 
         # Connect to display model signals
         mainwindow.display_model.display_events_changed.connect(self.update)  # Song, colors, modes changed
         mainwindow.display_model.played_states_changed.connect(self.update)  # Note played states changed
 
-        # Track time changes for viewport updates
-        mainwindow.scroller.current_time_changed.connect(self.set_time)
-
         self.render_thread = threading.Thread(target=self.render_loop, daemon=True)
         self.render_thread.start()
+        atexit.register(self.close)
 
     def update(self):
         """Mark that the display needs updating."""
         self.need_update = True
 
-    def set_time(self, time):
-        self.current_time = time
-        # Shift the visible window so the play line sits at current_time.
-        # play_line_seconds / zoom seconds of past content appear below the play line.
-        play_line_offset = self.play_line_seconds / self.zoom
-        new_time_range = (time - play_line_offset, time - play_line_offset + 3 / self.zoom)
-        if new_time_range != self.time_range:
-            self.time_range = new_time_range
-            self.update()
-
     def set_zoom(self, zoom):
         self.zoom = zoom
-        self.set_time(self.current_time)
+        self.update()
 
     def set_play_line(self, seconds: float):
         """Set the play line offset from the bottom, in seconds at zoom=1."""
         self.play_line_seconds = seconds
-        self.set_time(self.current_time)
+        self.update()
 
-    def set_time_range(self, time_range):
-        if time_range != self.time_range:
-            self.time_range = time_range
-            self.update()
+    def time_range_at(self, song_time):
+        """The (start, stop) song times shown when the play line is at song_time."""
+        # play_line_seconds / zoom seconds of past content appear below the play line.
+        start = song_time - self.play_line_seconds / self.zoom
+        return (start, start + 3 / self.zoom)
 
     def render_frame(self, time_range):
         rows, cols = config['rpi_display']['resolution']
@@ -217,23 +246,33 @@ class RPiRenderer:
         return frame
 
     def render_loop(self):
-        last_time = time.perf_counter()
-        while True:
-            start_time = time.perf_counter()
-            dt = start_time - last_time
-            sleep_time = max(0, 1/60 - dt)
-            time.sleep(sleep_time)
-            last_time = time.perf_counter()
-            self.update_frame()
-    
-    def update_frame(self):
-        # Only render and send if something changed
-        if not self.need_update:
-            return
+        """Render and send a frame whenever the Pi has room for one."""
+        self.sender.connect()
+        sent_range = None
+        while not self.stop:
+            if not self.sender.wait_until_ready(timeout=0.1):
+                continue
+            # Draw the song as it was max_queued refreshes before the frame is shown: the
+            # scroller has (nearly) reached that time, so time_at() barely extrapolates, and
+            # consecutive frames still step by exactly one refresh period.
+            lag = self.sender.max_queued * self.sender.refresh_period()
+            song_time = self.scroller.time_at(self.sender.next_display_time() - lag)
+            time_range = self.time_range_at(song_time)
+            # Only render and send if something changed
+            if time_range == sent_range and not self.need_update:
+                time.sleep(0.005)
+                continue
+            self.need_update = False
+            sent_range = time_range
+            self.sender.send_frame(self.render_frame(time_range))
 
-        self.need_update = False
-        frame = self.render_frame(self.time_range)
-        self.sender.send_frame(frame)
+    def close(self):
+        self.stop = True
+        self.render_thread.join(timeout=1)
+        if self.render_thread.is_alive():
+            # Sending the blank frame now could interleave with a frame still being sent.
+            raise RuntimeError("RPi render thread did not stop; not blanking the display")
+        self.sender.close()
 
 
 class GraphicsViewUpdateWatcher(QtCore.QObject):

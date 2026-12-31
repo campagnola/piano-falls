@@ -183,28 +183,22 @@ ethtool --set-eee eth0 eee off
 
 ### 4. Build the matrix driver
 
-The display uses [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
-with one added commit, on the `split-slowdown` branch of
-[campagnola/rpi-rgb-led-matrix](https://github.com/campagnola/rpi-rgb-led-matrix/tree/split-slowdown).
-That commit adds the `--led-slowdown-data` and `--led-slowdown-clock` flags (see
-[What the refresh rate depends on](#what-the-refresh-rate-depends-on)); use it until those
-flags are available upstream
-([hzeller/rpi-rgb-led-matrix#1922](https://github.com/hzeller/rpi-rgb-led-matrix/pull/1922)).
+The display uses [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix).
 Copy this `rpi/` folder to the Pi first (for example with
 `scp -r rpi <user>@<pi-hostname>:`), then build the library and the display server:
 
 ```bash
 mkdir -p ~/matrix && cd ~/matrix
-git clone -b split-slowdown https://github.com/campagnola/rpi-rgb-led-matrix
+git clone https://github.com/hzeller/rpi-rgb-led-matrix
 cd rpi-rgb-led-matrix
-git checkout 9224fd53f720008d87aeb34905069d2403655a6d
 make -C lib
 g++ -O3 -Wall -Iinclude ~/rpi/frame_server.cc -o ~/frame_server -Llib -lrgbmatrix -lrt -lm -lpthread
 cp ~/rpi/start_piano_server.sh ~/
 ```
 
-If you use a different library version, re-check the slowdown flags with the test pattern (step 6): what a given value
-means changes between versions.
+The flags in `start_piano_server.sh` were last tested with library commit `5bc51c3`
+(2026-12-27). What a slowdown value means can change between library versions, so check for
+stray pixels with the test pattern (step 6) after building or updating the library.
 
 ### 5. Start the server at boot
 
@@ -263,7 +257,7 @@ Eight chained 64×64 panels push the Pi and the library close to their limits. G
 usable refresh rate and smooth animation took all of the settings below. If one of them
 is missing, the symptom is usually visible flicker, a low refresh rate, or stutter.
 
-With everything in place, the panels refresh at about 68 Hz, measured with
+With everything in place, the panels refresh at about 72 Hz, measured with
 `--led-show-refresh` while `test_pattern.py` was streaming.
 
 **Panel refresh** (the library's refresh thread, running continuously):
@@ -271,7 +265,7 @@ With everything in place, the panels refresh at about 68 Hz, measured with
 | What | Where | Why |
 |---|---|---|
 | `adafruit-hat-pwm` mapping + GPIO4–GPIO18 jumper | `start_piano_server.sh`, Bonnet | The Pi's PWM hardware times the pulses instead of software |
-| `--led-slowdown-data=7 --led-slowdown-clock=4` | `start_piano_server.sh` | The Pi 4 toggles GPIO faster than this chain can follow. Clocking in pixel data takes most of each refresh. Each column needs time after its data is set (at least 6) and after the clock rises (at least 3); these values add one of margin to each. Tuning the two separately gives ~68 Hz, against ~54 Hz with `--led-slowdown-gpio=6` alone |
+| `--led-slowdown-data=7 --led-slowdown-clock=4` | `start_piano_server.sh` | The Pi 4 toggles GPIO faster than this chain can follow. Clocking in pixel data takes most of each refresh. Each column needs time after its data is set (at least 6) and after the clock rises (at least 3); these values add one of margin to each. Tuning the two separately gave ~68 Hz when first tuned, against ~54 Hz with `--led-slowdown-gpio=6` alone |
 | `--led-pwm-bits=10` and the other `--led-*` flags | `start_piano_server.sh` | Each flag is explained in the script |
 | Built-in audio blacklisted | `/etc/modprobe.d/blacklist-rgb-matrix.conf` | The sound driver uses the same PWM hardware as the pwm mapping |
 | `isolcpus=3` | `/boot/firmware/cmdline.txt` | The library pins its refresh thread to core 3; this keeps everything else off that core |
@@ -319,6 +313,9 @@ PWM bits, and an LSB time of 50 ns.
 ## Troubleshooting
 
 - **Stuttering or frozen frames:** check that EEE is off on `eth0` (see step 3).
+- **Whole panels flicker, refresh rate around 30 Hz:** the Pi is probably short of power and
+  has slowed its CPU. Run `vcgencmd get_throttled`: `0x0` is good, and a last digit other
+  than 0 means there is a problem right now. Check the Pi's USB-C cable and supply.
 - **Flicker or sparkles:** check everything under
   [What the refresh rate depends on](#what-the-refresh-rate-depends-on), especially that
   `isolcpus=3` is actually active.

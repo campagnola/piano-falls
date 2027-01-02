@@ -1,10 +1,12 @@
 """Frame pacing for the Raspberry Pi display, against a stand-in for rpi/frame_server.cc,
 and the scroller's song-time lookup that the renderer draws each frame for."""
+import atexit
 import math
 import pathlib
 import socket
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -12,7 +14,7 @@ import pytest
 from pianofalls.config import config
 from pianofalls.display_model import DisplayModel
 from pianofalls.musicxml import load_musicxml
-from pianofalls.rpi_display import FrameSender
+from pianofalls.rpi_display import FrameSender, RPiRenderer
 from pianofalls.scroller import TimeScroller
 
 
@@ -24,25 +26,34 @@ class FakeDisplayServer:
     """Like rpi/frame_server.cc: shows each frame at the next of a regular series of
     refreshes, then replies with the time it did. Times are time.perf_counter()."""
 
-    def __init__(self, period):
+    def __init__(self, period, port=0):
         self.period = period
         self.start = time.perf_counter()
         self.shown = []  # (frame number, refresh time)
-        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.listener = socket.create_server(('127.0.0.1', port))
         self.port = self.listener.getsockname()[1]
+        self.conn = None
+        self.replying = True
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def run(self):
-        conn, _ = self.listener.accept()
-        frames = conn.makefile('rb')
+        self.conn, _ = self.listener.accept()
+        frames = self.conn.makefile('rb')
         while len(frame := frames.read(FRAME_SIZE)) == FRAME_SIZE:
             refreshes = math.ceil((time.perf_counter() - self.start) / self.period)
             refresh_time = self.start + refreshes * self.period
             time.sleep(max(0.0, refresh_time - time.perf_counter()))
             self.shown.append((int(frame[0]), refresh_time))
-            conn.sendall(FrameSender.reply_format.pack(round(refresh_time * 1e9)))
-        conn.close()
+            if self.replying:
+                self.conn.sendall(FrameSender.reply_format.pack(round(refresh_time * 1e9)))
+        self.conn.close()
+
+    def stop(self):
+        """Close the connection and stop listening, as when the server exits."""
+        self.listener.close()
+        self.conn.shutdown(socket.SHUT_RDWR)
+        self.thread.join(timeout=1)
 
 
 @pytest.fixture
@@ -94,6 +105,66 @@ def test_sender_waits_for_the_display(rpi_config):
     assert not sender.wait_until_ready(timeout=0)
     assert sender.wait_until_ready(timeout=1)
     assert len(server.shown) == 1
+    sender.close()
+
+
+@pytest.fixture
+def start_renderer(rpi_config, scroller, monkeypatch):
+    """Return a function that starts an RPiRenderer, with short timeouts, for a given port."""
+    monkeypatch.setattr(FrameSender, 'timeout', 0.3)
+    monkeypatch.setattr(RPiRenderer, 'reconnect_interval', 0.1)
+    monkeypatch.setattr(RPiRenderer, 'heartbeat_interval', 0.1)
+    renderers = []
+
+    def start(port):
+        window = types.SimpleNamespace(display_model=scroller.display_model, scroller=scroller)
+        renderers.append(RPiRenderer(window, FrameSender('127.0.0.1', port)))
+
+    yield start
+    for renderer in renderers:
+        renderer.close()
+        atexit.unregister(renderer.close)
+
+
+def test_renderer_waits_for_the_server_to_start(start_renderer, wait_until):
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        port = listener.getsockname()[1]
+    start_renderer(port)
+    time.sleep(0.3)
+    server = FakeDisplayServer(0.01, port)
+    assert wait_until(lambda: server.shown)
+
+
+def test_renderer_reconnects_after_the_server_restarts(start_renderer, wait_until):
+    server = FakeDisplayServer(0.01)
+    start_renderer(server.port)
+    assert wait_until(lambda: server.shown)
+    server.stop()
+    restarted = FakeDisplayServer(0.01, server.port)
+    assert wait_until(lambda: len(restarted.shown) > 3)
+
+
+def test_renderer_reconnects_when_replies_stop(start_renderer, wait_until):
+    """A Pi that loses power doesn't close the connection; it just goes silent."""
+    server = FakeDisplayServer(0.01)
+    start_renderer(server.port)
+    assert wait_until(lambda: server.shown)
+    server.listener.close()
+    server.replying = False
+    restarted = FakeDisplayServer(0.01, server.port)
+    assert wait_until(lambda: len(restarted.shown) > 3)
+
+
+def test_slow_rendering_is_not_a_lost_connection(rpi_config, monkeypatch):
+    """Silence only counts while a frame is waiting to be shown."""
+    monkeypatch.setattr(FrameSender, 'timeout', 0.1)
+    server = FakeDisplayServer(0.01)
+    sender = FrameSender('127.0.0.1', server.port)
+    sender.connect()
+    for i in range(3):
+        sender.send_frame(np.full(RESOLUTION + (3,), i, dtype='uint8'))
+        time.sleep(0.35)
+        assert sender.wait_until_ready(timeout=1)
     sender.close()
 
 

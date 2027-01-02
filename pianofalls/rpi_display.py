@@ -1,4 +1,4 @@
-import socket, threading, time, atexit, collections, math, statistics, struct
+import socket, threading, time, atexit, collections, errno, math, statistics, struct
 import numpy as np
 import pyqtgraph as pg
 from .qt import QtGui, QtCore
@@ -24,6 +24,9 @@ class FrameSender:
     on the Pi's clock, at which the frame went on the panels. From these replies the
     sender knows how many frames are still waiting on the Pi, measures the refresh period,
     and predicts when the next frame sent will be shown.
+
+    connect(), wait_until_ready() and send_frame() raise ConnectionError if the Pi can't be
+    reached or stops replying. After disconnect(), connect() can be called again.
     """
     # Frames sent but not yet shown. With 2, one frame waits on the Pi for the next refresh
     # while the one after it is rendered and sent, so each frame has about two refresh
@@ -31,6 +34,9 @@ class FrameSender:
     max_queued = 2
     # Number of recent replies used to measure the refresh period and the clock offset.
     history_length = 128
+    # Seconds without progress (connecting, sending, or a reply to a waiting frame) after
+    # which the connection counts as lost. A Pi that loses power doesn't close the connection.
+    timeout = 2.0
     # Each reply: when the frame was shown, in nanoseconds of the Pi's CLOCK_MONOTONIC
     reply_format = struct.Struct('<q')
 
@@ -38,9 +44,15 @@ class FrameSender:
         self.host = host
         self.port = port
         self.sock = None
-        self.closing = False
         self.reply_thread = None
         self.cond = threading.Condition()
+        self._reset()
+
+    def _reset(self):
+        """Clear all per-connection state."""
+        self.closing = False
+        self.error = None  # the ConnectionError that ended the connection
+        self.waiting_since = None  # when the oldest queued frame began waiting for its reply
         self.queued = 0  # frames sent and not yet shown
         self.last_shown = None  # Pi time at which the last frame was shown
         self.intervals = collections.deque(maxlen=self.history_length)  # between frames shown
@@ -49,7 +61,11 @@ class FrameSender:
         self.clock_offsets = collections.deque(maxlen=self.history_length)
 
     def connect(self):
-        self.sock = socket.create_connection((self.host, self.port))
+        self._reset()
+        try:
+            self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except OSError as exc:
+            raise ConnectionError(str(exc)) from exc
         # Without this, the end of a frame can wait for the server's acknowledgement of the
         # previous packets (Nagle's algorithm).
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -62,12 +78,21 @@ class FrameSender:
         Returns False if the timeout expired first.
         """
         with self.cond:
-            return self.cond.wait_for(lambda: self.queued < self.max_queued, timeout)
+            ready = self.cond.wait_for(
+                lambda: self.error is not None or self.queued < self.max_queued, timeout)
+            if self.error is not None:
+                raise self.error
+            return ready
 
     def send_frame(self, frame):
         with self.cond:
+            if self.queued == 0:
+                self.waiting_since = time.perf_counter()
             self.queued += 1
-        self.sock.sendall(frame)
+        try:
+            self.sock.sendall(frame)
+        except OSError as exc:
+            raise ConnectionError(str(exc)) from exc
 
     def refresh_period(self):
         """Measured panel refresh period in seconds (1/60 until measured)."""
@@ -91,34 +116,80 @@ class FrameSender:
             return last_shown + refreshes * period
 
     def _receive_replies(self):
-        replies = self.sock.makefile('rb')
-        while reply := replies.read(self.reply_format.size):
-            received = time.perf_counter()
-            shown = self.reply_format.unpack(reply)[0] * 1e-9
+        try:
+            while (reply := self._read_reply()) is not None:
+                received = time.perf_counter()
+                shown = self.reply_format.unpack(reply)[0] * 1e-9
+                with self.cond:
+                    if self.last_shown is not None:
+                        self.intervals.append(shown - self.last_shown)
+                    self.clock_offsets.append(received - shown)
+                    self.last_shown = shown
+                    self.queued -= 1
+                    self.waiting_since = received
+                    self.cond.notify_all()
+            if not self.closing:
+                raise ConnectionError("the display server closed the connection")
+        except OSError as exc:
             with self.cond:
-                if self.last_shown is not None:
-                    self.intervals.append(shown - self.last_shown)
-                self.clock_offsets.append(received - shown)
-                self.last_shown = shown
-                self.queued -= 1
+                self.error = ConnectionError(str(exc))
                 self.cond.notify_all()
-        if not self.closing:
-            raise ConnectionError("The Raspberry Pi display server closed the connection")
+
+    def _read_reply(self):
+        """The next reply, or None if the server closed the connection."""
+        reply = b''
+        while len(reply) < self.reply_format.size:
+            try:
+                data = self.sock.recv(self.reply_format.size - len(reply))
+            except socket.timeout:
+                with self.cond:
+                    overdue = (self.queued > 0
+                               and time.perf_counter() - self.waiting_since > self.timeout)
+                if overdue:
+                    raise ConnectionError("the display server stopped replying")
+                continue  # nothing was due
+            if not data:
+                return None
+            reply += data
+        return reply
+
+    def disconnect(self):
+        """Drop the connection, if there is one, without blanking the display."""
+        if self.sock is None:
+            return
+        self.closing = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)  # wakes the reply thread
+        except OSError as exc:
+            if exc.errno != errno.ENOTCONN:  # the connection may already be gone
+                raise
+        self.reply_thread.join()
+        self.sock.close()
+        self.sock = None
 
     def close(self):
         """Blank the display and disconnect. Call only once no more frames are being sent."""
-        if self.sock is None:
-            return  # never connected
+        if self.sock is None or self.error is not None:
+            self.disconnect()  # no connection to send the blank frame on
+            return
         self.closing = True
         rows, cols = config['rpi_display']['resolution']
         self.send_frame(np.zeros((rows, cols, 3), dtype='uint8'))
         # The server closes its end once it has shown the blank frame.
         self.sock.shutdown(socket.SHUT_WR)
         self.reply_thread.join(timeout=1)
-        self.sock.close()
+        self.disconnect()
+        if self.error is not None:
+            raise self.error  # the blank frame may not have been shown
 
 
 class RPiRenderer:
+    # Seconds between attempts to connect to the Pi
+    reconnect_interval = 3.0
+    # Longest time between frames, even if nothing changed. The replies show that the Pi is
+    # still there.
+    heartbeat_interval = 1.0
+
     def __init__(self, mainwindow, sender):
         self.display_model = mainwindow.display_model
         self.scroller = mainwindow.scroller
@@ -132,7 +203,7 @@ class RPiRenderer:
         first_col, last_col = config['rpi_display']['bounds']
         self.canvas = Canvas(rows, cols, first_col, (last_col - first_col) / 88)
         self.effect_layer = EffectLayer(self.canvas)
-        self.stop = False
+        self.stop = threading.Event()
 
         # Connect to display model signals
         mainwindow.display_model.display_events_changed.connect(self.update)  # Song, colors, modes changed
@@ -217,10 +288,27 @@ class RPiRenderer:
         return frame
 
     def render_loop(self):
-        """Render and send a frame whenever the Pi has room for one."""
-        self.sender.connect()
+        """Stream frames to the Pi, reconnecting whenever the connection fails."""
+        reported = None  # the last problem printed, to print each only once
+        while not self.stop.is_set():
+            try:
+                self.sender.connect()
+                print("Connected to the RPi display")
+                reported = None
+                self.stream_frames()
+            except ConnectionError as exc:
+                if str(exc) != reported:
+                    reported = str(exc)
+                    print(f"RPi display unavailable: {exc}; "
+                          f"retrying every {self.reconnect_interval:g} s")
+                self.sender.disconnect()
+                self.stop.wait(self.reconnect_interval)
+
+    def stream_frames(self):
+        """Render and send a frame whenever the Pi has room for one, until stopped."""
         sent_range = None
-        while not self.stop:
+        sent_time = -math.inf
+        while not self.stop.is_set():
             if not self.sender.wait_until_ready(timeout=0.1):
                 continue
             # Draw the song as it was max_queued refreshes before the frame is shown: the
@@ -230,8 +318,11 @@ class RPiRenderer:
             display_time = self.sender.next_display_time()
             song_time = self.scroller.time_at(display_time - lag)
             time_range = self.time_range_at(song_time)
-            # Only render and send if something changed; effects change every frame
-            if time_range == sent_range and not self.need_update and not self.effect_layer.active:
+            # Only render and send if something changed (effects change every frame) or a
+            # heartbeat is due
+            heartbeat_due = time.perf_counter() - sent_time > self.heartbeat_interval
+            if (time_range == sent_range and not self.need_update
+                    and not self.effect_layer.active and not heartbeat_due):
                 time.sleep(0.005)
                 continue
             self.need_update = False
@@ -239,10 +330,12 @@ class RPiRenderer:
             frame = self.render_frame(time_range)
             self.effect_layer.draw(frame, display_time)
             self.sender.send_frame(frame)
+            sent_time = time.perf_counter()
 
     def close(self):
-        self.stop = True
-        self.render_thread.join(timeout=1)
+        self.stop.set()
+        # Connecting or sending can block for up to sender.timeout.
+        self.render_thread.join(timeout=self.sender.timeout + 1)
         if self.render_thread.is_alive():
             # Sending the blank frame now could interleave with a frame still being sent.
             raise RuntimeError("RPi render thread did not stop; not blanking the display")

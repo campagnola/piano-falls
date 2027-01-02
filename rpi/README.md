@@ -237,9 +237,10 @@ checkerboard band, and a white line sweeping from end to end.
    ```
    `resolution` is `[rows, columns]`. `bounds` are the first and last pixel columns that
    the 88 keys are drawn across; adjust them to line the notes up with the physical keys.
-3. Start Piano Falls (`python pianofalls.py`). It connects to the Pi only once, at
-   startup, so the Pi must already be up (see Troubleshooting if it wasn't). When Piano
-   Falls exits, it sends a blank frame to clear the panels.
+3. Start Piano Falls (`python pianofalls.py`). It tries to connect to the Pi every few
+   seconds until it succeeds, and again whenever the connection is lost, so the two can be
+   started in either order. When Piano Falls exits, it sends a blank frame to clear the
+   panels.
 
 Managing the server on the Pi:
 ```bash
@@ -300,7 +301,7 @@ frames at 65.2 Hz, each shown for exactly one refresh, and each advancing the so
 |---|---|---|
 | Frames paced by the replies, as above | `pianofalls/rpi_display.py`, `frame_server.cc` | One new frame per refresh, none dropped or repeated |
 | Double buffering with `SwapOnVSync` | `frame_server.cc` | A frame never changes while the panels are drawing it (no tearing) |
-| Render only when something changed | `pianofalls/rpi_display.py` | No work when idle |
+| Render only when something changed, and once a second | `pianofalls/rpi_display.py` | Almost no work when idle; the once-a-second frame detects a lost connection |
 | `TCP_NODELAY` at both ends | `pianofalls/rpi_display.py`, `frame_server.cc` | The end of a frame, and each reply, go out at once instead of waiting for acknowledgements |
 | Direct Ethernet link, TCP | setup step 3 | Low and predictable latency |
 | EEE off on `eth0` | `/etc/rc.local` | The adapter's power saving drops packets, and TCP stalls to resend them |
@@ -319,10 +320,10 @@ PWM bits, and an LSB time of 50 ns.
 - **Flicker or sparkles:** check everything under
   [What the refresh rate depends on](#what-the-refresh-rate-depends-on), especially that
   `isolcpus=3` is actually active.
-- **`ConnectionRefusedError` at startup, panels dark:** the server isn't running, or the
-  Ethernet link is down. The app keeps running but never reconnects. Check with
-  `ping 10.10.10.10` from the host and `systemctl status piano-display@$USER` on the Pi,
-  then restart Piano Falls.
+- **`RPi display unavailable` printed by Piano Falls, panels dark:** the server isn't
+  running, or the Ethernet link is down. Check with `ping 10.10.10.10` from the host and
+  `systemctl status piano-display@$USER` on the Pi. Piano Falls reconnects on its own once
+  the server is reachable.
 - **Panels stay dark, or `systemctl status piano-display@$USER` shows it restarting or
   `failed`:** if the server crashes repeatedly, systemd stops retrying and marks it
   failed. Run `journalctl -u piano-display@$USER -b` to see the errors, such as a

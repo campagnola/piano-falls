@@ -34,6 +34,11 @@ class FrameSender:
     max_queued = 2
     # Number of recent replies used to measure the refresh period and the clock offset.
     history_length = 128
+    # Measure the refresh period from replies this recent, in seconds
+    refresh_window = 3.0
+    # Frames shown further apart than this (in seconds) were sent apart, and say nothing
+    # about the refresh period.
+    max_refresh_period = 0.1
     # Seconds without progress (connecting, sending, or a reply to a waiting frame) after
     # which the connection counts as lost. A Pi that loses power doesn't close the connection.
     timeout = 2.0
@@ -55,7 +60,7 @@ class FrameSender:
         self.waiting_since = None  # when the oldest queued frame began waiting for its reply
         self.queued = 0  # frames sent and not yet shown
         self.last_shown = None  # Pi time at which the last frame was shown
-        self.intervals = collections.deque(maxlen=self.history_length)  # between frames shown
+        self.intervals = collections.deque(maxlen=self.history_length)  # (time shown, time since previous frame)
         # Host time minus Pi time, measured as each reply arrives. The smallest value has
         # the least network and scheduling delay.
         self.clock_offsets = collections.deque(maxlen=self.history_length)
@@ -96,12 +101,18 @@ class FrameSender:
 
     def refresh_period(self):
         """Measured panel refresh period in seconds (1/60 until measured)."""
+        rate = self.refresh_rate()
+        return 1 / 60 if rate is None else 1 / rate
+
+    def refresh_rate(self):
+        """Measured panel refresh rate in Hz, or None until measured."""
         with self.cond:
             if not self.intervals:
-                return 1 / 60
+                return None
             # Frames are shown a whole number of refreshes apart; the closest, exactly one.
-            shortest = min(self.intervals)
-            return statistics.median(i for i in self.intervals if i < 1.5 * shortest)
+            intervals = [interval for _, interval in self.intervals]
+            shortest = min(intervals)
+            return 1 / statistics.median(i for i in intervals if i < 1.5 * shortest)
 
     def next_display_time(self):
         """Host time (time.perf_counter) at which the next frame sent will be shown."""
@@ -121,8 +132,10 @@ class FrameSender:
                 received = time.perf_counter()
                 shown = self.reply_format.unpack(reply)[0] * 1e-9
                 with self.cond:
-                    if self.last_shown is not None:
-                        self.intervals.append(shown - self.last_shown)
+                    if self.last_shown is not None and shown - self.last_shown < self.max_refresh_period:
+                        self.intervals.append((shown, shown - self.last_shown))
+                        while self.intervals[0][0] < shown - self.refresh_window:
+                            self.intervals.popleft()
                     self.clock_offsets.append(received - shown)
                     self.last_shown = shown
                     self.queued -= 1
@@ -189,6 +202,8 @@ class RPiRenderer:
     # Longest time between frames, even if nothing changed. The replies show that the Pi is
     # still there.
     heartbeat_interval = 1.0
+    # Sent back to back, because only consecutive frames measure the refresh period
+    heartbeat_frames = 2
 
     def __init__(self, mainwindow, sender):
         self.display_model = mainwindow.display_model
@@ -203,6 +218,7 @@ class RPiRenderer:
         first_col, last_col = config['rpi_display']['bounds']
         self.canvas = Canvas(rows, cols, first_col, (last_col - first_col) / 88)
         self.effect_layer = EffectLayer(self.canvas)
+        self.connection_error = "not connected yet"  # why there is no connection, or None
         self.stop = threading.Event()
 
         # Connect to display model signals
@@ -289,25 +305,28 @@ class RPiRenderer:
 
     def render_loop(self):
         """Stream frames to the Pi, reconnecting whenever the connection fails."""
-        reported = None  # the last problem printed, to print each only once
         while not self.stop.is_set():
             try:
                 self.sender.connect()
                 print("Connected to the RPi display")
-                reported = None
+                self.connection_error = None
                 self.stream_frames()
             except ConnectionError as exc:
-                if str(exc) != reported:
-                    reported = str(exc)
+                if str(exc) != self.connection_error:
+                    self.connection_error = str(exc)
                     print(f"RPi display unavailable: {exc}; "
                           f"retrying every {self.reconnect_interval:g} s")
                 self.sender.disconnect()
                 self.stop.wait(self.reconnect_interval)
+            except Exception as exc:
+                self.connection_error = f"rendering failed: {exc!r}"
+                raise
 
     def stream_frames(self):
         """Render and send a frame whenever the Pi has room for one, until stopped."""
         sent_range = None
         sent_time = -math.inf
+        frames_due = 0  # left to send in the current heartbeat
         while not self.stop.is_set():
             if not self.sender.wait_until_ready(timeout=0.1):
                 continue
@@ -318,13 +337,15 @@ class RPiRenderer:
             display_time = self.sender.next_display_time()
             song_time = self.scroller.time_at(display_time - lag)
             time_range = self.time_range_at(song_time)
-            # Only render and send if something changed (effects change every frame) or a
-            # heartbeat is due
-            heartbeat_due = time.perf_counter() - sent_time > self.heartbeat_interval
+            if time.perf_counter() - sent_time > self.heartbeat_interval:
+                frames_due = self.heartbeat_frames
+            # Only render and send if something changed (effects change every frame) or for
+            # a heartbeat
             if (time_range == sent_range and not self.need_update
-                    and not self.effect_layer.active and not heartbeat_due):
+                    and not self.effect_layer.active and frames_due == 0):
                 time.sleep(0.005)
                 continue
+            frames_due = max(0, frames_due - 1)
             self.need_update = False
             sent_range = time_range
             frame = self.render_frame(time_range)

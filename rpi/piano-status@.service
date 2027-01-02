@@ -1,0 +1,17 @@
+# Template unit: the instance name is the user whose home directory holds
+# status_server.py and start_piano_server.sh, e.g.  systemctl enable --now piano-status@pi
+[Unit]
+Description=Piano Falls display health reports
+After=network.target
+
+[Service]
+User=%i
+ExecStart=/usr/bin/python3 /home/%i/status_server.py
+# ethtool needs this to read the EEE setting
+AmbientCapabilities=CAP_NET_ADMIN
+Nice=10
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

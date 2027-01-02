@@ -119,6 +119,7 @@ def start_renderer(rpi_config, scroller, monkeypatch):
     def start(port):
         window = types.SimpleNamespace(display_model=scroller.display_model, scroller=scroller)
         renderers.append(RPiRenderer(window, FrameSender('127.0.0.1', port)))
+        return renderers[-1]
 
     yield start
     for renderer in renderers:
@@ -166,6 +167,16 @@ def test_slow_rendering_is_not_a_lost_connection(rpi_config, monkeypatch):
         time.sleep(0.35)
         assert sender.wait_until_ready(timeout=1)
     sender.close()
+
+
+def test_refresh_rate_is_measured_while_idle(start_renderer, wait_until):
+    """Nothing on screen changes, so only heartbeats are sent."""
+    server = FakeDisplayServer(0.02)
+    renderer = start_renderer(server.port)
+    assert wait_until(lambda: len(server.shown) > 8)
+    assert renderer.sender.refresh_rate() == pytest.approx(50, abs=0.1)
+    server.period = 0.04  # the Pi slows down
+    assert wait_until(lambda: renderer.sender.refresh_rate() == pytest.approx(25, abs=0.1), timeout=6)
 
 
 @pytest.fixture

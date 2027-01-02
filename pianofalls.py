@@ -3,6 +3,7 @@ from pianofalls.midi import MidiInput, MidiOutput
 from pianofalls.qt import QtWidgets
 from pianofalls.mainwindow import MainWindow
 from pianofalls.rpi_display import FrameSender, RPiRenderer
+from pianofalls.rpi_status import RPiStatus
 from pianofalls.config import config
 from pianofalls.song_repository import SongRepository
 
@@ -77,6 +78,8 @@ if __name__ == '__main__':
         renderer.set_play_line(w.ctrl_panel.play_line_spin.value())
         w.ctrl_panel.effects_changed.connect(renderer.effect_layer.reload)
         renderer.connect_midi_input(midi_input)
+        rpi_status = RPiStatus(renderer, rpi['ip_address'])
+        w.ctrl_panel.add_status_source(rpi_status)
         # watcher = GraphicsViewUpdateWatcher(w.view)
         # watcher.new_frame.connect(sender.send_frame)
 

@@ -24,6 +24,8 @@ and to keep a frame always waiting on the Pi; see [Frame delivery](#frame-delive
 | `start_piano_server.sh` | `~/start_piano_server.sh` | Runs the display server with the tuned panel settings (each flag is explained in the script) |
 | `piano-display@.service` | `/etc/systemd/system/` | Starts `start_piano_server.sh` at boot and restarts it if it dies |
 | `frame_server.cc` | built as `~/frame_server` | The display server: receives frames over TCP and shows each for one panel refresh |
+| `status_server.py` | `~/status_server.py` | Reports voltage, CPU speed and setup problems to Piano Falls |
+| `piano-status@.service` | `/etc/systemd/system/` | Starts `status_server.py` at boot |
 | `test_pattern.py` | anywhere | Streams a test pattern covering all 8 panels to the display server |
 | `hardware/` | — | 3D-printable frame: Blender model, STL exports, ChiTuBox print file, render |
 
@@ -39,7 +41,8 @@ and to keep a frame always waiting on the Pi; see [Frame delivery](#frame-delive
 | 1 | 5V 10A switching power supply | [658](https://www.adafruit.com/product/658) |
 
 You also need:
-- a microSD card and a USB-C supply for the Pi
+- a microSD card for the Pi
+- solder and heat-shrink tubing to splice the panels' power cables together
 - an Ethernet cable from the Pi to the host PC (the host needs a free Ethernet port and
   uses Wi-Fi for everything else)
 - the frame parts listed under [Frame](#frame-3d-printed): printed parts, 56 M3 screws,
@@ -65,7 +68,7 @@ panels. And they hold the strip upright on top of the keyboard.
 | `hardware/top_bracket.stl` | Top connector between neighbouring panels. It has a slot that holds the rail |
 | `hardware/bottom_bracket.stl` | Bottom connector between neighbouring panels |
 | `hardware/leg.stl` | Leg that rests on the keyboard |
-| `hardware/piano_screen_parts.chitubox` | The parts laid out with supports, ready to slice for a resin printer |
+| `hardware/piano_screen_parts.chitubox` | The parts laid out with supports, ready to slice for a resin printer (the original was printed in Elegoo tough resin) |
 
 - **Rail:** in the model it is about 1250 mm long with a 30 × 12 mm profile. No source
   has been found for it yet. Check the slot in `top_bracket.stl` against any profile you
@@ -94,9 +97,9 @@ See Adafruit's [Bonnet guide](https://learn.adafruit.com/adafruit-rgb-matrix-bon
 ### Panel chain
 
 - Seat the Bonnet on the Pi's GPIO header.
-- Run the ribbon cable from the Bonnet's output to the **input** of panel 1. Each panel's
-  output feeds the next panel's input. The arrows printed on the back of the panels
-  should all point the same way along the chain.
+- Use the ribbon cables that come with the panels. Run one from the Bonnet's output to
+  the **input** of panel 1. Each panel's output feeds the next panel's input. The arrows
+  printed on the back of the panels should all point the same way along the chain.
 - Panel 1, the one nearest the Pi in the chain, is pixel columns 0–63. The renderer puts
   the lowest key at the left of the frame and the play line at the bottom (row 63). So
   panel 1 goes at the **bass end**, with all panels mounted upright, and the falling notes
@@ -104,11 +107,13 @@ See Adafruit's [Bonnet guide](https://learn.adafruit.com/adafruit-rgb-matrix-bon
 
 ### Power
 
-- The 5V 10A supply plugs into the Bonnet's DC jack. Each panel's power cable (4-pin
-  connector at the panel, spade lugs at the other end) connects red to +5V and black to
-  GND.
-- Power the Pi from its own USB-C supply. The Bonnet has a diode that can back-feed the
-  Pi, but Adafruit recommends separate power.
+- The 5V 10A supply plugs into the Bonnet's DC jack and powers everything. The Bonnet
+  passes 5V on to the Pi through the GPIO header, so the Pi has no USB-C supply.
+- All eight panels are wired in parallel to the Bonnet's 5V output: red to +5V and black to
+  GND. The power cables that come with the panels are spliced together (soldered, with heat
+  shrink).
+- Because the Pi and panels share this supply, a poor contact at the plug or a splice
+  lowers the Pi's voltage too, most of all when the panels are bright.
 - Adafruit rates each 5407 panel at up to 4 A at full white, which is far more than 10 A
   for eight panels. 10 A is enough here because the waterfall is mostly black, and the
   server runs at `--led-brightness=70`. Don't run full-screen white test patterns on
@@ -210,6 +215,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now piano-display@$USER
 ```
 
+Then install the status server, which tells Piano Falls about voltage, CPU speed and setup
+problems:
+```bash
+cp ~/rpi/status_server.py ~/
+sudo cp ~/rpi/piano-status@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now piano-status@$USER
+```
+
 ### 6. Test the panels
 
 With the server running, stream a test pattern to it:
@@ -241,6 +255,10 @@ checkerboard band, and a white line sweeping from end to end.
    seconds until it succeeds, and again whenever the connection is lost, so the two can be
    started in either order. When Piano Falls exits, it sends a blank frame to clear the
    panels.
+
+The icon at the right of Piano Falls' control panel shows whether the display is connected
+and healthy. Click it for the refresh rate, recent voltage dips, CPU state, and whether the
+settings below are in place.
 
 Managing the server on the Pi:
 ```bash
@@ -301,7 +319,7 @@ frames at 65.2 Hz, each shown for exactly one refresh, and each advancing the so
 |---|---|---|
 | Frames paced by the replies, as above | `pianofalls/rpi_display.py`, `frame_server.cc` | One new frame per refresh, none dropped or repeated |
 | Double buffering with `SwapOnVSync` | `frame_server.cc` | A frame never changes while the panels are drawing it (no tearing) |
-| Render only when something changed, and once a second | `pianofalls/rpi_display.py` | Almost no work when idle; the once-a-second frame detects a lost connection |
+| Render only when something changed, plus two frames once a second | `pianofalls/rpi_display.py` | Almost no work when idle; the extra frames detect a lost connection and measure the refresh rate |
 | `TCP_NODELAY` at both ends | `pianofalls/rpi_display.py`, `frame_server.cc` | The end of a frame, and each reply, go out at once instead of waiting for acknowledgements |
 | Direct Ethernet link, TCP | setup step 3 | Low and predictable latency |
 | EEE off on `eth0` | `/etc/rc.local` | The adapter's power saving drops packets, and TCP stalls to resend them |
@@ -316,7 +334,8 @@ PWM bits, and an LSB time of 50 ns.
 - **Stuttering or frozen frames:** check that EEE is off on `eth0` (see step 3).
 - **Whole panels flicker, refresh rate around 30 Hz:** the Pi is probably short of power and
   has slowed its CPU. Run `vcgencmd get_throttled`: `0x0` is good, and a last digit other
-  than 0 means there is a problem right now. Check the Pi's USB-C cable and supply.
+  than 0 means there is a problem right now. Check the 5V supply, its plug in the Bonnet's
+  jack, and the power splices. Wiggling a bad connection makes the voltage come and go.
 - **Flicker or sparkles:** check everything under
   [What the refresh rate depends on](#what-the-refresh-rate-depends-on), especially that
   `isolcpus=3` is actually active.

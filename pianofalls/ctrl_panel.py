@@ -4,6 +4,7 @@ from .config import config
 from .scroller import SCROLL_MODES
 from .params_dialog import ParamsDialog
 from .effects import EFFECTS
+from .device_status import DeviceStatusButton
 
 
 class CtrlPanel(QtWidgets.QWidget):
@@ -102,6 +103,10 @@ class CtrlPanel(QtWidgets.QWidget):
         self.record_button.toggled.connect(self.recording_toggled)
         for action in self.effect_actions.values():
             action.toggled.connect(self.on_effect_toggled)
+
+    def add_status_source(self, source):
+        """Show an icon for the health of an attached device (see device_status.py)."""
+        self.layout.addWidget(DeviceStatusButton(source))
 
     def load_config(self):
         scroll_mode = config['scroll_mode']
